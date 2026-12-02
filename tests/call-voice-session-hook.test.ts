@@ -7,7 +7,9 @@
  * words still last) and, with none, the reply's estimate (speechFallbackMs), the silence
  * turns and time marks from the clock, the speech pause (a speech start with no words
  * pauses Silence and never resets it: noise blips, the dropped-detection rule, no stacking,
- * muting ending it; only the student's words reset Silence), endCall (mic muted, reply spoken in full, then the avatar stops
+ * muting ending it; only the student's words reset Silence), the quiet gap after a speech
+ * start or end (no check-in before the student's words arrive), the 30 s dropped rule (a
+ * long answer gets no check-in), endCall (mic muted, reply spoken in full, then the avatar stops
  * and onCallEnd gets the reason), the "[call]" diagnostics (no reply or student text),
  * mute (Anam's own input mute on the same stream) and the Anam session config (set at
  * render only). The review fixes: the pending ending's reason, an interruption that keeps
@@ -342,23 +344,75 @@ describe("Dana / Dr. Kim: the shared call brain", () => {
     );
   });
 
-  it("a start with no end within 10 s is a dropped detection: Silence carries on from its paused value then; a late end changes nothing", async () => {
+  it("a start with no end within 30 s is a dropped detection: Silence carries on from its paused value then; a late end only starts the quiet gap", async () => {
     await startDanaCall();
     await personaFinished();
     await vi.advanceTimersByTimeAsync(5_000);
     avatarModule.callbacks.onUserSpeechStarted?.("speech-1");
-    // Dropped at 15 s (10 s after the start): Silence carries on from 5 s, so the check-in is due at 30 s.
-    await vi.advanceTimersByTimeAsync(15_000);
+    // Not dropped yet at 34.9 s.
+    await vi.advanceTimersByTimeAsync(29_900);
+    expect(callLines()).not.toContain("[call] speech dropped: silence resumed at 5 s");
+    // Dropped at 35 s (30 s after the start): Silence carries on from 5 s.
+    await vi.advanceTimersByTimeAsync(200);
     expect(callLines()).toEqual(
       expect.arrayContaining(["[call] speech started: silence paused at 5 s", "[call] speech dropped: silence resumed at 5 s"])
     );
-    // The end arriving late (20 s): no pause is open, so nothing moves.
+    // The end arriving late (40 s): no pause is open, so Silence doesn't move; Silence reaches 20 s at 50 s.
+    await vi.advanceTimersByTimeAsync(4_900);
     avatarModule.callbacks.onUserSpeechEnded?.("speech-1");
     await vi.advanceTimersByTimeAsync(9_900);
     expect(sent()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(200);
-    expect(lastSent()?.body).toMatchObject({ silent: true, silenceSeconds: 20, callSeconds: 30 });
+    expect(lastSent()?.body).toMatchObject({ silent: true, silenceSeconds: 20, callSeconds: 50 });
     expect(callLines().filter((line) => line.includes("silence resumed"))).toHaveLength(1);
+  });
+
+  // ── The quiet gap after speech, and the 30 s dropped rule ───
+
+  it("speaking at 19 s, stopping at 21 s: no check-in before their words arrive", async () => {
+    await startDanaCall();
+    await personaFinished();
+    await vi.advanceTimersByTimeAsync(19_000);
+    avatarModule.callbacks.onUserSpeechStarted?.("speech-1");
+    await vi.advanceTimersByTimeAsync(2_000);
+    avatarModule.callbacks.onUserSpeechEnded?.("speech-1");
+    // Silence is back to 19 s and reaches 20 s at 22 s, but the quiet gap holds the check-in.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sent()).toHaveLength(1);
+    // Their words arrive at 23 s: a turn, and no check-in ever went.
+    await studentSaid("Sorry, I was thinking about it.");
+    expect(sent()).toHaveLength(2);
+    expect(lastSent()?.body).toMatchObject({ newMessage: "Sorry, I was thinking about it." });
+    expect(sent().some((request) => request.body.silent === true)).toBe(false);
+  });
+
+  it("speaking at 19 s, stopping at 21 s with no words: the check-in comes 5 s after the speech end", async () => {
+    await startDanaCall();
+    await personaFinished();
+    await vi.advanceTimersByTimeAsync(19_000);
+    avatarModule.callbacks.onUserSpeechStarted?.("speech-1");
+    await vi.advanceTimersByTimeAsync(2_000);
+    avatarModule.callbacks.onUserSpeechEnded?.("speech-1");
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(sent()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent()).toHaveLength(2);
+    // Silence kept counting meanwhile (19 s + 5 s): only the turn waited.
+    expect(lastSent()?.body).toMatchObject({ silent: true, silenceSeconds: 24, callSeconds: 26 });
+  });
+
+  it("a 25 s answer with no speech end gets no check-in; its words then go as a turn", async () => {
+    await startDanaCall();
+    await personaFinished();
+    await vi.advanceTimersByTimeAsync(15_000);
+    avatarModule.callbacks.onUserSpeechStarted?.("speech-1");
+    // 25 s of talking, no USER_SPEECH_ENDED: still paused (the dropped rule is 30 s), so no check-in.
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(sent()).toHaveLength(1);
+    expect(callLines().some((line) => line.includes("speech dropped"))).toBe(false);
+    await studentSaid("So that's how our scheduling works across all twelve offices.");
+    expect(sent()).toHaveLength(2);
+    expect(lastSent()?.body).toMatchObject({ newMessage: "So that's how our scheduling works across all twelve offices.", silenceSeconds: 15 });
   });
 
   it("noise blips (start then end, no words) at 5 s and 12 s: the check-in at 20 s of real silence plus the paused time, not 20 s after the last blip", async () => {

@@ -53,6 +53,12 @@ export type CallTimings = {
   silenceAfterCheckIn: number;
   /** Muted this long on the student's turn: the browser's muted turn (the persona says they seem to be on mute), once per muted stretch. */
   mutedReminder: number;
+  /**
+   * A check-in, afterCheckIn or mute reminder waits until this long has passed since Anam
+   * last reported the student's speech starting or ending (time marks don't wait), so none
+   * fires in the gap between the student stopping and their words arriving.
+   */
+  quietGapAfterSpeech: number;
   /** From here there is no model call at all: the call just ends. */
   backstop: number;
   /** The connection lost this long (the browser offline, or Anam's connection closed while offline): the call ends ("connection_lost"). */
@@ -69,6 +75,7 @@ export const CALL_TIMINGS: Record<CallPersona, CallTimings> = {
     silence: 20,
     silenceAfterCheckIn: 10,
     mutedReminder: 10,
+    quietGapAfterSpeech: 5,
     backstop: 1080,
     connectionLostLimit: 300,
     voiceDetectionOptions: { speechEnhancementLevel: 1, silenceBeforeSessionEndSeconds: 180 },
@@ -80,6 +87,7 @@ export const CALL_TIMINGS: Record<CallPersona, CallTimings> = {
     silence: 20,
     silenceAfterCheckIn: 10,
     mutedReminder: 10,
+    quietGapAfterSpeech: 5,
     backstop: 1080,
     connectionLostLimit: 300,
     voiceDetectionOptions: { speechEnhancementLevel: 1, silenceBeforeSessionEndSeconds: 180 },

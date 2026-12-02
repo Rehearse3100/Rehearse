@@ -755,6 +755,7 @@ describe("server only, and the config", () => {
       silence: 20,
       silenceAfterCheckIn: 10,
       mutedReminder: 10,
+      quietGapAfterSpeech: 5,
       backstop: 1080,
       connectionLostLimit: 300,
       voiceDetectionOptions: { speechEnhancementLevel: 1, silenceBeforeSessionEndSeconds: 180 },

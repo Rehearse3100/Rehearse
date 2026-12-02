@@ -72,7 +72,9 @@
  *   marks, check-ins and mute reminder): a cough or click never resets it, only the
  *   student's words (a turn) do. USER_SPEECH_ENDED, USER_SPEECH_DROPPED_MS with no end, a
  *   mute or the avatar stopping resumes it from there. No pause while muted; pauses don't
- *   stack. Each step adds a note to the transcript;
+ *   stack. Each step adds a note to the transcript. Every speech start or end (not while
+ *   muted) also holds the check-in, afterCheckIn and mute reminder for quietGapAfterSpeech
+ *   (time marks don't wait), as in the live call;
  * - talk(reply) makes the avatar speak, once SESSION_READY has fired;
  * - stopStreaming() plus stopping the mic tracks to stop.
  * The mic starts muted each time the avatar starts (the SDK's muteInputAudio() right after
@@ -98,6 +100,7 @@ import {
   clockAfterReplyFinished,
   clockAfterSilencePaused,
   clockAfterSilenceResumed,
+  clockAfterSpeechEvent,
   clockAfterSilentTurnFailed,
   clockAfterTurnSent,
   dueMutedReminder,
@@ -823,16 +826,23 @@ export function AiCallTester({ simulationId, classId }: AiCallTesterProps): Reac
       });
       // The student's speech before any words: Silence pauses (a cough or click never resets
       // it; only their words do), as in the live call. Muted, Anam can't hear them: no pause.
+      // Every start or end (not while muted) also starts the quiet gap: no check-in or mute
+      // reminder until quietGapAfterSpeech after it.
       client.addListener(AnamEvent.USER_SPEECH_STARTED, (): void => {
         if (clientRef.current !== client || isMicMutedRef.current) {
           return;
         }
-        speechStartedAtRef.current = Date.now();
+        const at = Date.now();
+        speechStartedAtRef.current = at;
+        updateClock((current) => clockAfterSpeechEvent(current, at));
         pauseSilenceForSpeech();
       });
       client.addListener(AnamEvent.USER_SPEECH_ENDED, (): void => {
         if (clientRef.current !== client) {
           return;
+        }
+        if (!isMicMutedRef.current) {
+          updateClock((current) => clockAfterSpeechEvent(current, Date.now()));
         }
         resumeSilenceAfterSpeech("ended");
       });
@@ -883,7 +893,7 @@ export function AiCallTester({ simulationId, classId }: AiCallTesterProps): Reac
       addLine({ kind: "error", text: `Avatar failed to start: ${errorText(error)}`, ms: null });
       stopAvatar();
     }
-  }, [addLine, markReplyFinished, runClockChecks, setStartPending, stopAvatar, pauseSilenceForSpeech, resumeSilenceAfterSpeech]);
+  }, [addLine, markReplyFinished, runClockChecks, setStartPending, stopAvatar, pauseSilenceForSpeech, resumeSilenceAfterSpeech, updateClock]);
 
   // Stop cleanly when the page closes or the component unmounts.
   useEffect(() => {

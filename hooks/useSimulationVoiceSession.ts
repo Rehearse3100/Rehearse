@@ -29,7 +29,11 @@
  * USER_SPEECH_ENDED, or USER_SPEECH_DROPPED_MS with no end, as Anam's events reference
  * advises) only pauses it: Silence then carries on from its paused value, so a long answer
  * never gets the check-in and a cough or click never restarts the count. Pauses don't
- * stack, none opens while muted, and muting ends an open one at once.
+ * stack, none opens while muted, and muting ends an open one at once. A check-in,
+ * afterCheckIn or mute reminder also waits CALL_TIMINGS.quietGapAfterSpeech after the last
+ * speech start or end (not while muted), so none fires between the student stopping and
+ * their words arriving; time marks don't wait. USER_SPEECH_DROPPED_MS is 30 s, so a long
+ * answer without a speech end never resumes Silence mid-answer.
  * TALK_STREAM_INTERRUPTED (the student cut the persona off) only stops playback: a turn in
  * flight carries on. Queued words go on the next clock tick (and on unmute). A silent turn
  * or mute reminder whose request fails doesn't count.
@@ -82,6 +86,7 @@ import {
   clockAfterSilentTurnFailed,
   clockAfterSilencePaused,
   clockAfterSilenceResumed,
+  clockAfterSpeechEvent,
   clockAfterTurnSent,
   dueMutedReminder,
   dueSilenceTurn,
@@ -748,17 +753,25 @@ export function useSimulationVoiceSession(
     if (isMicMuted()) {
       return;
     }
-    studentSpeechStartedAtRef.current = Date.now();
+    const at = Date.now();
+    studentSpeechStartedAtRef.current = at;
+    // The silent turns and the mute reminder wait CALL_TIMINGS.quietGapAfterSpeech from here.
+    updateClock((current) => clockAfterSpeechEvent(current, at));
     // Only on the student's turn: during the persona's turn Silence is already at 00:00.
     pauseSilenceForSpeech();
-  }, [pauseSilenceForSpeech]);
+  }, [pauseSilenceForSpeech, updateClock]);
 
   const handleUserSpeechEnded = useCallback((): void => {
     if (!isCallPersona(configRef.current.persona)) {
       return;
     }
+    // Recorded before Silence resumes, so a check-in already due waits for the quiet gap
+    // (their words usually arrive within it). Muted, Anam can't hear them: not recorded.
+    if (!isMicMuted()) {
+      updateClock((current) => clockAfterSpeechEvent(current, Date.now()));
+    }
     releaseSilenceHold("ended");
-  }, [releaseSilenceHold]);
+  }, [releaseSilenceHold, updateClock]);
 
   /** Anam's end of speech for a persona message (`how`: how handleMessageHistoryUpdated saw it, for the log). */
   const handlePersonaSpeechEnded = useCallback(

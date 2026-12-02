@@ -5,7 +5,8 @@
  * and the Silence readout, the time marks (wrap-up start, final stretch, time up), the
  * two silent turns (the check-in, then afterCheckIn), the start request's localTime, the
  * mm:ss readout, the speech pause (a speech start with no words pauses Silence and never
- * resets it; pauses don't stack; muting ends one), a failed silent turn not counting,
+ * resets it; pauses don't stack; muting ends one), the quiet gap after a speech start or
+ * end (the silent turns and mute reminder wait; time marks don't), a failed silent turn not counting,
  * the mute reminder (muted time counts as silence; the reminder once per muted stretch;
  * unmuting resets nothing else), and the end-of-speech fallback's estimate
  * (speechFallbackMs). Pure functions: every rule
@@ -30,6 +31,7 @@ import {
   clockAfterReplyFinished,
   clockAfterSilencePaused,
   clockAfterSilenceResumed,
+  clockAfterSpeechEvent,
   clockAfterSilentTurnFailed,
   clockAfterTurnSent,
   dueMutedReminder,
@@ -65,7 +67,7 @@ describe("constants", () => {
     expect([SPEECH_FALLBACK_BASE_MS, SPEECH_FALLBACK_PER_WORD_MS, SPEECH_FALLBACK_MIN_MS, SPEECH_FALLBACK_MAX_MS]).toEqual([
       2_000, 400, 3_000, 30_000,
     ]);
-    expect(USER_SPEECH_DROPPED_MS).toBe(10_000);
+    expect(USER_SPEECH_DROPPED_MS).toBe(30_000);
     expect([...TIME_MARKS]).toEqual(["wrapUpStart", "finalStretch", "callLength"]);
     for (const persona of CALL_PERSONAS) {
       const timings = CALL_TIMINGS[persona];
@@ -100,6 +102,7 @@ describe("call time and Silence", () => {
       offsetSeconds: 0,
       silenceSince: null,
       silencePausedAt: null,
+      lastSpeechEventAt: null,
       silenceTurnsSent: 0,
       timeMarksDone: 0,
       mutedSince: null,
@@ -295,6 +298,42 @@ describe("a speech start with no words only pauses Silence; only the student's w
     expect(silenceSecondsAt(muted, at(18))).toBe(13);
     expect(dueMutedReminder(muted, T0 + 17_900, TIMINGS, false)).toBe(false);
     expect(dueMutedReminder(muted, at(8 + TIMINGS.mutedReminder), TIMINGS, false)).toBe(true);
+  });
+
+  it("the quiet gap: a check-in comes due only 5 s after the last speech start or end; Silence itself is unchanged", () => {
+    expect(TIMINGS.quietGapAfterSpeech).toBe(5);
+    // Starts speaking at 19 s, stops at 21 s with no words: Silence carries on from 19 s (20 s at 22 s).
+    let clock = clockAfterSpeechEvent(openedClock(0), at(19));
+    clock = clockAfterSilencePaused(clock, at(19));
+    clock = clockAfterSpeechEvent(clockAfterSilenceResumed(clock, at(21)), at(21));
+    expect(clock.lastSpeechEventAt).toBe(at(21));
+    expect(silenceSecondsAt(clock, at(22))).toBe(20);
+    expect(dueSilenceTurn(clock, T0 + 25_900, TIMINGS, false)).toBeNull();
+    expect(dueSilenceTurn(clock, at(26), TIMINGS, false)).toBe("checkIn");
+    expect(silenceSecondsAt(clock, at(26))).toBe(24);
+    // afterCheckIn waits for it too.
+    const afterCheckIn = clockAfterSpeechEvent(clockAfterReplyFinished(clockAfterTurnSent(clock, at(26), "silence", TIMINGS), at(28)), at(36));
+    expect(dueSilenceTurn(afterCheckIn, at(40), TIMINGS, false)).toBeNull();
+    expect(dueSilenceTurn(afterCheckIn, at(41), TIMINGS, false)).toBe("afterCheckIn");
+    // Time marks don't wait.
+    const late = clockAfterSpeechEvent(openedClock(0), at(TIMINGS.wrapUpStart - 1));
+    expect(dueTimeMark(late, at(TIMINGS.wrapUpStart), TIMINGS, false)).toBe("wrapUpStart");
+  });
+
+  it("the quiet gap holds the mute reminder too; with no speech activity it comes 10 s after the mute", () => {
+    const muted = clockAfterMicMuted(openedClock(0), at(5));
+    expect(dueMutedReminder(muted, at(15), TIMINGS, false)).toBe(true);
+    // A speech event at 12 s (as Anam reported it before the mute took effect): the reminder waits until 17 s.
+    const heard = clockAfterSpeechEvent(muted, at(12));
+    expect(dueMutedReminder(heard, T0 + 16_900, TIMINGS, false)).toBe(false);
+    expect(dueMutedReminder(heard, at(17), TIMINGS, false)).toBe(true);
+  });
+
+  it("clockAfterSpeechEvent: no change before the call starts or after it ends", () => {
+    const empty = emptyCallClock();
+    expect(clockAfterSpeechEvent(empty, at(1))).toBe(empty);
+    const ended = endCallClock(openedClock(0), at(5));
+    expect(clockAfterSpeechEvent(ended, at(6))).toBe(ended);
   });
 
   it("the student's words (a turn) end a pause and reset Silence once the turn's reply finishes", () => {

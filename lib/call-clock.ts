@@ -3,9 +3,11 @@
  * The live call's clock: pure rules (every one takes the time as a number, so they need
  * no browser) for the call time, the Silence readout, the time marks (wrap-up start, final
  * stretch, time up), the two silent turns (the check-in, then afterCheckIn), the mute
- * reminder (muted time counts as silence; the reminder comes first) and the speech pause
- * (a speech start with no words only pauses Silence; only the student's words reset it),
- * from CALL_TIMINGS in lib/call-config.ts. Client-safe. Used by the live Dana and Dr. Kim calls
+ * reminder (muted time counts as silence; the reminder comes first), the speech pause
+ * (a speech start with no words only pauses Silence; only the student's words reset it)
+ * and the quiet gap (no silent turn or mute reminder within quietGapAfterSpeech of the
+ * student's last speech start or end), from CALL_TIMINGS in lib/call-config.ts.
+ * Client-safe. Used by the live Dana and Dr. Kim calls
  * (hooks/useSimulationVoiceSession.ts) and the /tester/ai-call page, which keeps its own
  * test controls (+30 sec) and reads these rules from here.
  */
@@ -27,11 +29,12 @@ export const SPEECH_FALLBACK_PER_WORD_MS = 400;
 export const SPEECH_FALLBACK_MIN_MS = 3_000;
 export const SPEECH_FALLBACK_MAX_MS = 30_000;
 /**
- * Anam's guidance (its JavaScript SDK events reference): a USER_SPEECH_STARTED with no
- * USER_SPEECH_ENDED this long after it is a dropped detection, so a missed end can't
- * hold the Silence readout forever.
+ * A USER_SPEECH_STARTED with no USER_SPEECH_ENDED this long after it is a dropped detection
+ * (Anam's JavaScript SDK events reference advises such a timeout), so a missed end can't
+ * pause Silence forever. 30 s, so a long answer without a speech end never resumes Silence
+ * mid-answer.
  */
-export const USER_SPEECH_DROPPED_MS = 10_000;
+export const USER_SPEECH_DROPPED_MS = 30_000;
 
 /**
  * How long after talk(text) to wait for Anam's end of speech before counting the reply as
@@ -76,6 +79,11 @@ export type CallClock = {
    */
   silencePausedAt: number | null;
   /**
+   * When Anam last reported the student's speech starting or ending (not while muted), or
+   * null: the silent turns and the mute reminder wait quietGapAfterSpeech from here.
+   */
+  lastSpeechEventAt: number | null;
+  /**
    * Silent turns sent since the student's last turn (or Start call): 0 = the check-in may
    * fire, 1 = the afterCheckIn turn may fire, 2 = neither until the student speaks.
    */
@@ -96,6 +104,7 @@ export function emptyCallClock(): CallClock {
     offsetSeconds: 0,
     silenceSince: null,
     silencePausedAt: null,
+    lastSpeechEventAt: null,
     silenceTurnsSent: 0,
     timeMarksDone: 0,
     mutedSince: null,
@@ -234,6 +243,21 @@ export function endCallClock(clock: CallClock, now: number): CallClock {
   return clock.endedAt === null ? { ...clock, endedAt: now } : clock;
 }
 
+/**
+ * Anam reported the student's speech starting or ending at `now` (USER_SPEECH_STARTED or
+ * USER_SPEECH_ENDED; the caller skips them while muted): the silent turns and the mute
+ * reminder wait quietGapAfterSpeech from here. Silence itself doesn't change. No change
+ * before the call starts or after it ends.
+ */
+export function clockAfterSpeechEvent(clock: CallClock, now: number): CallClock {
+  return clock.startedAt === null || clock.endedAt !== null ? clock : { ...clock, lastSpeechEventAt: now };
+}
+
+/** At least quietGapAfterSpeech has passed since the student's last speech start or end (or there was none). */
+function isQuietGapOver(clock: CallClock, now: number, timings: CallTimings): boolean {
+  return clock.lastSpeechEventAt === null || now - clock.lastSpeechEventAt >= timings.quietGapAfterSpeech * 1000;
+}
+
 /** True while the call runs and it's the student's turn: no reply coming or being spoken (a speech pause may be open). */
 export function isStudentsTurn(clock: CallClock, isBusy: boolean): boolean {
   return clock.startedAt !== null && clock.endedAt === null && !isBusy && clock.silenceSince !== null;
@@ -255,13 +279,14 @@ export function dueTimeMark(clock: CallClock, now: number, timings: CallTimings,
 }
 
 /**
- * The silent turn to send now, or null, on the student's turn while Silence counts: the
- * check-in when Silence reaches the silence timing, or, once the check-in went, the
- * afterCheckIn turn when Silence (counting again from the check-in's reply) reaches
- * silenceAfterCheckIn.
+ * The silent turn to send now, or null, on the student's turn while Silence counts and the
+ * quiet gap after their last speech start or end is over: the check-in when Silence
+ * reaches the silence timing, or, once the check-in went, the afterCheckIn turn when
+ * Silence (counting again from the check-in's reply) reaches silenceAfterCheckIn. A turn
+ * held by the gap goes once it is over (Silence keeps counting meanwhile).
  */
 export function dueSilenceTurn(clock: CallClock, now: number, timings: CallTimings, isBusy: boolean): "checkIn" | "afterCheckIn" | null {
-  if (!isSilenceCounting(clock, isBusy)) {
+  if (!isSilenceCounting(clock, isBusy) || !isQuietGapOver(clock, now, timings)) {
     return null;
   }
   const silenceSeconds = silenceSecondsAt(clock, now);
@@ -286,11 +311,18 @@ export function mutedSecondsAt(clock: CallClock, now: number): number {
 
 /**
  * True when the mute reminder is due, on the student's turn: muted for mutedReminder
- * seconds (mutedSecondsAt) and not yet sent this muted stretch. It goes before a due
- * silent turn, so a muted student hears it before the check-in or the silence ending.
+ * seconds (mutedSecondsAt), not yet sent this muted stretch, and the quiet gap after the
+ * student's last speech start or end is over. It goes before a due silent turn, so a
+ * muted student hears it before the check-in or the silence ending.
  */
 export function dueMutedReminder(clock: CallClock, now: number, timings: CallTimings, isBusy: boolean): boolean {
-  return isSilenceCounting(clock, isBusy) && !clock.isMutedReminderSent && clock.mutedSince !== null && mutedSecondsAt(clock, now) >= timings.mutedReminder;
+  return (
+    isSilenceCounting(clock, isBusy) &&
+    isQuietGapOver(clock, now, timings) &&
+    !clock.isMutedReminderSent &&
+    clock.mutedSince !== null &&
+    mutedSecondsAt(clock, now) >= timings.mutedReminder
+  );
 }
 
 export const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
