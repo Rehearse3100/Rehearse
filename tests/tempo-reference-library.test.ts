@@ -302,28 +302,26 @@ describe("the rendered library", () => {
     expect(render(library("prospecting"))).not.toContain("Manager feedback");
   });
 
-  it("the library reads only the note from stage_data.icp (current or old shape)", () => {
+  it("the library reads only the note from stage_data.icp (current or older shapes)", () => {
     const graded = {
-      rubricVersion: "tempo-icp-v1",
-      fields: {},
-      criteria: [{ id: "industry", verdict: "met", evidence: "dental", gap: "", points: 20 }],
-      score: 87.5,
-      band: "strong",
-      note: "Strong start on the industry.",
+      rubricId: "tempo-icp",
+      rubricVersion: "tempo-icp-v2",
       status: "graded",
-      gradedAt: "2026-10-18T00:00:00.000Z",
+      mark: 8.8,
+      total: 87.5,
+      rows: [{ id: "industry", credit: 20, outcome: "met", checks: [{ id: "industry_vertical", level: "yes", credit: 1, quoteVerified: true }] }],
+      flags: ["quote-not-found:disqualifier_second"],
+      note: "Strong start on the industry.",
+      gradedAt: "2026-12-07T00:00:00.000Z",
       feedbackSeen: true,
     };
     const data = buildReferenceLibrary({ currentStage: "discovery", stageData: { icp: graded }, scores: [] });
     expect(data.icpNote).toBe("Strong start on the industry.");
-    expect(JSON.stringify(data)).not.toMatch(/87\.5|strong"|criteria|evidence/);
-    expect(
-      buildReferenceLibrary({
-        currentStage: "discovery",
-        stageData: { icp: { result: "affirmed", displayText: "Old fixed text.", originalText: "x", activeIcpText: "x" } },
-        scores: [],
-      }).icpNote
-    ).toBe("Old fixed text.");
+    expect(JSON.stringify(data)).not.toMatch(/87\.5|8\.8|rows|flags|quote|outcome/);
+    const noteFrom = (icp: Record<string, unknown>): string | null =>
+      buildReferenceLibrary({ currentStage: "discovery", stageData: { icp }, scores: [] }).icpNote;
+    expect(noteFrom({ rubricVersion: "tempo-icp-v1", status: "graded", note: "Version one note.", score: 70 })).toBe("Version one note.");
+    expect(noteFrom({ result: "affirmed", displayText: "Old fixed text.", originalText: "x", activeIcpText: "x" })).toBe("Old fixed text.");
     expect(buildReferenceLibrary({ currentStage: "discovery", stageData: {}, scores: [] }).icpNote).toBeNull();
   });
 

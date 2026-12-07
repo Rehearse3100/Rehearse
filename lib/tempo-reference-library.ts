@@ -10,10 +10,10 @@
  * Objection Handling calls (transcript; "Upcoming" until the call is saved),
  * Presentation (the student's submitted slides) and Negotiation (levers and pricing
  * on the Negotiation stage). No answer-key data is read here, and the ICP review's
- * score, band and criteria never leave stage_data: only its note does.
+ * mark, rows and flags never leave stage_data: only its note does.
  */
 
-import { parseIcpGradeRecord } from "@/lib/icp-grading";
+import { readIcpNoteView } from "@/lib/icp-note";
 import { parseCallTranscript } from "@/lib/tempo-call-transcript";
 import { DISCOVERY_PERSONA } from "@/lib/tempo-discovery";
 import { OBJECTION_PERSONA } from "@/lib/tempo-objections";
@@ -221,7 +221,7 @@ export function buildReferenceLibrary(input: {
   };
   const wizard = normalizeProspectingWizardState(input.stageData as Partial<ProspectingWizardState>);
   const savedPitch = input.stageData.presentation;
-  const icpNote = parseIcpGradeRecord(input.stageData.icp)?.note.trim() ?? "";
+  const icpNote = readIcpNoteView(input.stageData.icp)?.note.trim() ?? "";
   return {
     currentStage: input.currentStage,
     icpRows: isIcpSubmitted(wizard.currentStepId, Boolean(rowFor("prospecting"))) ? buildIcpRows(wizard) : null,

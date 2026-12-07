@@ -1,6 +1,7 @@
 /**
  * badge-grading-routes.test.ts
- * POST /api/student/grade-badges and the badge branch of POST /api/student/complete-stage,
+ * POST /api/student/grade-badges and the badge branch of POST /api/student/complete-stage
+ * (plus its copy of the ICP note into the prospecting transcript),
  * against a fake database client. Auth, OpenAI grading, and lead conversion are mocked;
  * nothing touches the network or the live database.
  */
@@ -311,6 +312,33 @@ describe("POST /api/student/complete-stage", () => {
       transcript: BODY.transcript,
       badges_earned: ["pres_roi_quantified"],
     });
+  });
+
+  it("Prospecting: the transcript carries the ICP note, status and rubric version, never the mark, rows or flags", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const icp = {
+      rubricId: "tempo-icp",
+      rubricVersion: "tempo-icp-v2",
+      status: "graded",
+      mark: 8,
+      total: 80,
+      rows: [{ id: "industry", credit: 20, outcome: "met", checks: [] }],
+      flags: ["quote-not-found:disqualifier_second"],
+      note: "Saved manager note.",
+      gradedAt: "2026-12-07T00:00:00.000Z",
+      feedbackSeen: true,
+    };
+    state.respond = respondForAttempt({ ...TEMPO_ATTEMPT, stage_data: { icp } });
+    await completeStageRoute(
+      jsonRequest("http://x/api/student/complete-stage", { ...BODY, stage: "prospecting", transcript: "{\"openingMessage\":\"Hi\"}" })
+    );
+
+    const transcript = JSON.parse(findQuery("stage_scores", "upsert").values?.transcript as string) as Record<string, unknown>;
+    expect(transcript).toEqual({
+      openingMessage: "Hi",
+      icp: { rubricVersion: "tempo-icp-v2", status: "graded", note: "Saved manager note." },
+    });
+    errorSpy.mockRestore();
   });
 
   it("returns the existing 500 and does not advance when the save fails", async () => {

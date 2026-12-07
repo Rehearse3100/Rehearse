@@ -9,7 +9,7 @@
 
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
-import { parseIcpGradeRecord } from "@/lib/icp-grading";
+import { readIcpNoteView } from "@/lib/icp-note";
 import { getNextStage } from "@/lib/stages";
 import { createServiceClient } from "@/lib/supabase/server";
 import { isTempoAttempt, readJoinedSimulationTitle } from "@/lib/tempo-attempt";
@@ -70,9 +70,8 @@ export async function POST(request: Request): Promise<NextResponse> {
     }
 
     // Ensure the prospecting transcript carries the ICP review (rubric version,
-    // status and the manager note) from stage_data.icp, in the current or the old
-    // shape, even if the client omitted it. The score, band and criteria stay in
-    // stage_data only.
+    // status and the manager note) from stage_data.icp, even if the client omitted
+    // it. The mark, total, rows and flags stay in stage_data only.
     let transcriptToStore = transcript;
     if (stage === "prospecting") {
       try {
@@ -81,12 +80,13 @@ export async function POST(request: Request): Promise<NextResponse> {
             ? (JSON.parse(transcript) as Record<string, unknown>)
             : {};
         const stageData = (attempt.stage_data ?? {}) as Record<string, unknown>;
-        const icpRecord = parseIcpGradeRecord(stageData.icp);
-        if (icpRecord && !parsed.icp) {
+        const icpView = readIcpNoteView(stageData.icp);
+        if (icpView && !parsed.icp) {
+          const { rubricVersion } = stageData.icp as Record<string, unknown>;
           parsed.icp = {
-            rubricVersion: icpRecord.rubricVersion,
-            status: icpRecord.status,
-            note: icpRecord.note,
+            rubricVersion: typeof rubricVersion === "string" ? rubricVersion : "",
+            status: icpView.status,
+            note: icpView.note,
           };
           transcriptToStore = JSON.stringify(parsed);
         }

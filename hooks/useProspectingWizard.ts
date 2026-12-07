@@ -3,14 +3,16 @@
  * State and persistence for the Tempo Stage 1 Prospecting wizard.
  * Research step uses company-directory scoped chats (per-company history).
  * ICP review: Next on the ICP step sends the ICP to /api/student/icp-check
- * (graded once) and the manager's note shows until Continue marks it seen; a seen
- * note means Next simply moves on. The note is loaded with the draft on resume.
+ * (graded once) and the manager's note shows until Continue marks it seen; once
+ * Continue is clicked, Next simply moves on. The responses carry only the note and
+ * its status, so this hook tracks the Continue click itself. The note is loaded with
+ * the draft on resume (and shows again if the student is still on the ICP step).
  */
 
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { IcpNoteView } from "@/lib/icp-grading";
+import { readIcpNoteView, type IcpNoteView } from "@/lib/icp-note";
 import { completeStage } from "@/lib/attempt-actions";
 import type { ProspectDirectoryCompany } from "@/lib/tempo-prospect-directory";
 import {
@@ -73,8 +75,10 @@ type UseProspectingWizardResult = {
   dismissProspectingHandoff: () => void;
   /** Called when the onboarding briefing video ends. */
   completeOnboarding: () => void;
-  /** The manager's note on the ICP (note and state only); null until reviewed. */
+  /** The manager's note on the ICP (note and status only); null until reviewed. */
   icpNote: IcpNoteView | null;
+  /** True once Continue was clicked on the note in this visit. */
+  isIcpNoteSeen: boolean;
   isReviewingIcp: boolean;
   isContinuingIcp: boolean;
   /** Shown when the review request itself fails (the student can try again). */
@@ -86,18 +90,6 @@ type UseProspectingWizardResult = {
 };
 
 const ICP_REVIEW_ERROR = "Could not review your ICP right now. Try again.";
-
-/** Reads the note from the icp-check API (GET returns { icp }, POST the view itself). */
-function readIcpNoteView(raw: unknown): IcpNoteView | null {
-  if (!raw || typeof raw !== "object") {
-    return null;
-  }
-  const { status, note, feedbackSeen } = raw as Record<string, unknown>;
-  if ((status !== "graded" && status !== "ungraded") || typeof note !== "string") {
-    return null;
-  }
-  return { status, note, feedbackSeen: feedbackSeen === true };
-}
 
 /**
  * Manages prospecting wizard state, scoped research chat, save, and submit flows.
@@ -113,6 +105,7 @@ export function useProspectingWizard({
   const [isAILoading, setIsAILoading] = useState(false);
   const [chatInput, setChatInput] = useState("");
   const [icpNote, setIcpNote] = useState<IcpNoteView | null>(null);
+  const [isIcpNoteSeen, setIsIcpNoteSeen] = useState(false);
   const [isReviewingIcp, setIsReviewingIcp] = useState(false);
   const [isContinuingIcp, setIsContinuingIcp] = useState(false);
   const [icpReviewError, setIcpReviewError] = useState("");
@@ -367,7 +360,7 @@ export function useProspectingWizard({
     } catch {
       /* the local continue still moves on; the note shows again on resume */
     }
-    setIcpNote((prev) => (prev ? { ...prev, feedbackSeen: true } : prev));
+    setIsIcpNoteSeen(true);
     try {
       await handleStepAdvance("research");
     } finally {
@@ -380,7 +373,7 @@ export function useProspectingWizard({
       return;
     }
     // Seen: move on as before. Showing: Next works like Continue. Never re-graded.
-    if (icpNote?.feedbackSeen) {
+    if (icpNote && isIcpNoteSeen) {
       await handleStepAdvance("research");
       return;
     }
@@ -413,9 +406,6 @@ export function useProspectingWizard({
         throw new Error("ICP review failed");
       }
       setIcpNote(view);
-      if (view.feedbackSeen) {
-        await handleStepAdvance("research");
-      }
     } catch {
       setIcpReviewError(ICP_REVIEW_ERROR);
     } finally {
@@ -427,6 +417,7 @@ export function useProspectingWizard({
     handleStepAdvance,
     icpNote,
     isContinuingIcp,
+    isIcpNoteSeen,
     isReviewingIcp,
     state,
     testBypass,
@@ -610,6 +601,7 @@ export function useProspectingWizard({
     dismissProspectingHandoff,
     completeOnboarding,
     icpNote,
+    isIcpNoteSeen,
     isReviewingIcp,
     isContinuingIcp,
     icpReviewError,

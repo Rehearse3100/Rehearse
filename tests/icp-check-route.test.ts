@@ -1,16 +1,17 @@
 /**
  * icp-check-route.test.ts
- * /api/student/icp-check against a fake database and a mocked OpenAI client (no
- * network, no live database): step A then step B with the right models and
- * settings, the saved record shape, a note naming a directory company or the real
- * range falling back to the code-built note, step A failing as "ungraded" without
- * blocking, a graded ICP never re-graded, responses that never carry the score,
- * band or criteria, GET and PATCH, and an incomplete ICP refused.
+ * /api/student/icp-check on the scoring engine, against a fake database and a mocked
+ * OpenAI client (no network, no live database): the judge call then the note call, the
+ * saved result record (stage_data.icp, with feedbackSeen), responses that carry only the
+ * note and status, a note naming a directory company or a territory city or with a fake
+ * quote replaced by the code-built note, a failed judge saved as "pending" (never a 0),
+ * a graded ICP never re-graded (records saved before tempo-icp-v2 included), GET and
+ * PATCH on the new and the old record shapes, and an incomplete ICP refused.
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, PATCH, POST } from "@/app/api/student/icp-check/route";
-import { TEMPO_ICP_NOTE_COPY } from "@/lib/tempo-icp-criteria";
+import { TEMPO_ICP_RUBRIC } from "@/lib/server/scoring/rubrics/tempo-icp";
 
 // ── Fakes ───
 
@@ -21,11 +22,13 @@ type Query = {
   eqs: Array<[string, unknown]>;
 };
 
+type CreateCall = (request: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>;
+
 const state = vi.hoisted(() => ({
   queries: [] as Query[],
   stageData: {} as Record<string, unknown>,
   companyNames: [] as string[],
-  create: vi.fn(),
+  create: vi.fn<CreateCall>(),
 }));
 
 vi.mock("openai", () => ({
@@ -98,16 +101,31 @@ const FIELDS = {
   icpDisqualifier3: "",
 };
 
-const GRADE_REPLY = JSON.stringify({
-  industry: { verdict: "met", evidence: "Multi-location dental and veterinary groups", gap: "" },
-  decision_maker: { verdict: "met", evidence: "Director of Operations", gap: "" },
-  signals: { verdict: "met", evidence: "Still books by phone", gap: "" },
-  // Not in the student's text: downgraded to partial.
-  disqualifiers: { verdict: "met", evidence: "spending freeze", gap: "Add a second hard walk-away rule." },
+const JUDGE_REPLY = JSON.stringify({
+  checks: [
+    { id: "industry_vertical", level: "yes", quote: "dental and veterinary" },
+    { id: "industry_multi_location", level: "yes", quote: "Multi-location" },
+    { id: "industry_specific", level: "partly", quote: "dental and veterinary groups" },
+    { id: "decision_maker_operations", level: "yes", quote: "Director of Operations" },
+    { id: "decision_maker_not_wrong_contact", level: "yes", quote: "Director of Operations who owns scheduling" },
+    { id: "signals_manual_scheduling", level: "yes", quote: "Still books by phone" },
+    { id: "signals_current_strain", level: "yes", quote: "recently opened a new location" },
+    { id: "signals_verifiable", level: "partly", quote: "books by phone" },
+    { id: "disqualifier_first", level: "yes", quote: "Locked into a scheduling vendor contract" },
+    // Not in the student's text: voided to 0 and flagged.
+    { id: "disqualifier_second", level: "yes", quote: "spending freeze" },
+  ],
 });
 
 const words = (count: number): string => Array.from({ length: count }, (_, i) => `word${i}`).join(" ");
 const GOOD_NOTE = `You wrote "Director of Operations who owns scheduling", which is exactly who to call. ${words(70)} What would make you walk away?`;
+
+/** The code-built note for these verdicts: industry, decision maker, size and signals met; disqualifiers partial. */
+const CODE_NOTE = [
+  TEMPO_ICP_RUBRIC.note.opening,
+  ...TEMPO_ICP_RUBRIC.rows.slice(0, 4).map((row) => row.coaching.met),
+  TEMPO_ICP_RUBRIC.rows[4]!.coaching.partial,
+].join(" ") + `\n\n${TEMPO_ICP_RUBRIC.note.closing}`;
 
 const reply = (content: string): { choices: Array<{ message: { content: string } }> } => ({ choices: [{ message: { content } }] });
 
@@ -124,98 +142,108 @@ beforeEach(() => {
   process.env.OPENAI_API_KEY = "test-key";
 });
 
-describe("POST: grade once, then the note", () => {
-  it("step A (gpt-4o, temperature 0, strict JSON schema) then step B (gpt-4o, 0.4); saves the full record", async () => {
-    state.create.mockResolvedValueOnce(reply(GRADE_REPLY)).mockResolvedValueOnce(reply(GOOD_NOTE));
+describe("POST: graded once by the engine", () => {
+  it("judge call then note call; saves the result record with feedbackSeen", async () => {
+    state.create.mockResolvedValueOnce(reply(JUDGE_REPLY)).mockResolvedValueOnce(reply(GOOD_NOTE));
     const res = await post({ attemptId: "attempt-1", icpText: "ignored", fields: FIELDS });
     expect(res.status).toBe(200);
 
-    const [gradeCall, noteCall] = state.create.mock.calls.map((call) => call[0]);
-    expect(gradeCall).toMatchObject({ model: "gpt-4o", temperature: 0, response_format: { type: "json_schema" } });
-    expect(gradeCall.response_format.json_schema.strict).toBe(true);
-    expect(noteCall).toMatchObject({ model: "gpt-4o", temperature: 0.4 });
-    expect(noteCall.response_format).toBeUndefined();
+    const [judgeCall, noteCall] = state.create.mock.calls;
+    expect(judgeCall?.[0]).toMatchObject({
+      model: "gpt-6-luna",
+      reasoning_effort: "low",
+      response_format: { type: "json_schema", json_schema: { strict: true } },
+    });
+    expect(judgeCall?.[1]).toEqual({ timeout: 20_000, maxRetries: 0 });
+    expect(noteCall?.[0]).toMatchObject({ model: "gpt-6-luna" });
+    expect(JSON.stringify([judgeCall, noteCall])).not.toContain("gpt-4o");
 
     const icp = savedIcp();
     expect(Object.keys(icp).sort()).toEqual(
-      ["band", "criteria", "feedbackSeen", "fields", "gradedAt", "note", "rubricVersion", "score", "status"].sort()
+      ["feedbackSeen", "flags", "gradedAt", "mark", "note", "rows", "rubricId", "rubricVersion", "status", "total"].sort()
     );
+    // 20 × 2.5/3 + 15 + 15 (3–10 is full credit) + 25 × 2.5/3 + 25 × 1/2 = 80.
     expect(icp).toMatchObject({
-      rubricVersion: "tempo-icp-v1",
-      fields: FIELDS,
+      rubricId: "tempo-icp",
+      rubricVersion: "tempo-icp-v2",
       status: "graded",
+      total: 80,
+      mark: 8,
+      flags: ["quote-not-found:disqualifier_second"],
       note: GOOD_NOTE,
       feedbackSeen: false,
-      // 20 + 15 + 15 (3–10 is met) + 25 + 12.5 (disqualifiers downgraded) = 87.5
-      score: 87.5,
-      band: "strong",
     });
-    expect((icp.criteria as Array<{ id: string; verdict: string }>).map((c) => [c.id, c.verdict])).toEqual([
-      ["industry", "met"],
-      ["decision_maker", "met"],
-      ["size", "met"],
-      ["signals", "met"],
-      ["disqualifiers", "partial"],
+    const rows = icp.rows as Array<{ id: string; credit: number; outcome: string; checks: Array<Record<string, unknown>> }>;
+    expect(rows.map((row) => [row.id, row.credit, row.outcome])).toEqual([
+      ["industry", 16.67, "met"],
+      ["decision_maker", 15, "met"],
+      ["size", 15, "met"],
+      ["signals", 20.83, "met"],
+      ["disqualifiers", 12.5, "partial"],
+    ]);
+    expect(rows[4]?.checks).toEqual([
+      { id: "disqualifier_first", level: "yes", credit: 1, quoteVerified: true },
+      { id: "disqualifier_second", level: "yes", credit: 0, quoteVerified: false },
     ]);
     expect(state.stageData.otherKey).toBe("kept");
   });
 
-  it("the response carries only the note and its state: no score, band or criteria", async () => {
-    state.create.mockResolvedValueOnce(reply(GRADE_REPLY)).mockResolvedValueOnce(reply(GOOD_NOTE));
+  it("the response body carries only the note and status", async () => {
+    state.create.mockResolvedValueOnce(reply(JUDGE_REPLY)).mockResolvedValueOnce(reply(GOOD_NOTE));
     const body = (await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()) as Record<string, unknown>;
-    expect(body).toEqual({ status: "graded", note: GOOD_NOTE, feedbackSeen: false });
-    expect(JSON.stringify(body)).not.toMatch(/score|band|criteria|87\.5/);
+    expect(body).toEqual({ status: "graded", note: GOOD_NOTE });
+    expect(JSON.stringify(body)).not.toMatch(/mark|total|rows|flags|rubric|feedbackSeen|quote-not-found/);
   });
 
   it.each([
     ["a directory company name", `${GOOD_NOTE} Look at accounts like Summit Dental Group.`],
-    ["the real range", `${words(90)} Aim for 3-12 locations.`],
-    ["a territory city", `${words(90)} Start in Denver.`],
-    ["too few words", "Nice work."],
-  ])("a note with %s falls back to the code-built note", async (_label, badNote) => {
-    state.create.mockResolvedValueOnce(reply(GRADE_REPLY)).mockResolvedValueOnce(reply(badNote));
+    ["a territory city", `${GOOD_NOTE} Start in Denver.`],
+    ["a fake quote", `You wrote "multi-location chains with 40 clinics", which is a start. ${words(80)}`],
+  ])("a note with %s is replaced by the code-built note", async (_label, badNote) => {
+    state.create.mockResolvedValueOnce(reply(JUDGE_REPLY)).mockResolvedValueOnce(reply(badNote));
     const body = (await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()) as { note: string };
-    expect(body.note).not.toBe(badNote);
-    expect(body.note).toContain(TEMPO_ICP_NOTE_COPY.fallback.closing);
-    expect(body.note).toContain("Add a second hard walk-away rule.");
-    expect(body.note).not.toMatch(/Summit Dental Group|3-12|Denver/);
-    expect(savedIcp()).toMatchObject({ status: "graded", note: body.note });
+    expect(body).toEqual({ status: "graded", note: CODE_NOTE });
+    expect(savedIcp()).toMatchObject({ status: "graded", note: CODE_NOTE, total: 80 });
+    expect((savedIcp().flags as string[]).some((flag) => flag.startsWith("note-code-built:"))).toBe(true);
   });
 
-  it("step B failing also uses the fallback note; the grade is kept", async () => {
-    state.create.mockResolvedValueOnce(reply(GRADE_REPLY)).mockRejectedValueOnce(new Error("timeout"));
-    const body = (await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()) as { status: string; note: string };
-    expect(body.status).toBe("graded");
-    expect(body.note).toContain(TEMPO_ICP_NOTE_COPY.fallback.closing);
-    expect(savedIcp().score).toBe(87.5);
-  });
-
-  it("step A failing: saved as ungraded with the encouraging note, no score, and the student isn't blocked", async () => {
-    state.create.mockRejectedValueOnce(new Error("rate limited"));
+  it("the judge failing after its retry: saved pending with the neutral note and no mark; the student isn't blocked", async () => {
+    state.create.mockRejectedValueOnce(new Error("rate limited")).mockRejectedValueOnce(new Error("timeout"));
     const res = await post({ attemptId: "attempt-1", fields: FIELDS });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: "ungraded", note: TEMPO_ICP_NOTE_COPY.ungradedNote, feedbackSeen: false });
-    expect(savedIcp()).toMatchObject({ status: "ungraded", score: null, band: null, criteria: [], fields: FIELDS });
-    expect(state.create).toHaveBeenCalledTimes(1);
+    expect(await res.json()).toEqual({ status: "pending", note: TEMPO_ICP_RUBRIC.note.pending });
+    expect(savedIcp()).toMatchObject({ status: "pending", mark: null, total: null, rows: [], flags: ["judge-failed"], feedbackSeen: false });
+    expect(state.create).toHaveBeenCalledTimes(2);
   });
 
-  it("an unreadable grading reply or no API key is ungraded too", async () => {
-    state.create.mockResolvedValueOnce(reply("{\"industry\": {}}"));
-    expect(((await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()) as { status: string }).status).toBe("ungraded");
-    state.stageData = {};
+  it("no API key is pending too, without a model call", async () => {
     delete process.env.OPENAI_API_KEY;
-    expect(((await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()) as { status: string }).status).toBe("ungraded");
-    expect(state.create).toHaveBeenCalledTimes(1);
+    expect(await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()).toEqual({
+      status: "pending",
+      note: TEMPO_ICP_RUBRIC.note.pending,
+    });
+    expect(state.create).not.toHaveBeenCalled();
   });
 
-  it("a second POST returns the graded record without grading again", async () => {
-    state.create.mockResolvedValueOnce(reply(GRADE_REPLY)).mockResolvedValueOnce(reply(GOOD_NOTE));
+  it("a second POST returns the graded record without grading again; a pending one is graded", async () => {
+    state.create.mockResolvedValueOnce(reply(JUDGE_REPLY)).mockResolvedValueOnce(reply(GOOD_NOTE));
     await post({ attemptId: "attempt-1", fields: FIELDS });
     const saved = JSON.stringify(savedIcp());
     const again = await post({ attemptId: "attempt-1", fields: { ...FIELDS, icpTargetVerticals: "Something else entirely" } });
-    expect(await again.json()).toEqual({ status: "graded", note: GOOD_NOTE, feedbackSeen: false });
+    expect(await again.json()).toEqual({ status: "graded", note: GOOD_NOTE });
     expect(state.create).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(savedIcp())).toBe(saved);
+
+    state.stageData = { icp: { ...savedIcp(), status: "pending", mark: null, total: null, rows: [], note: "Pending." } };
+    state.create.mockResolvedValueOnce(reply(JUDGE_REPLY)).mockResolvedValueOnce(reply(GOOD_NOTE));
+    expect(await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()).toEqual({ status: "graded", note: GOOD_NOTE });
+    expect(state.create).toHaveBeenCalledTimes(4);
+  });
+
+  it("a record graded before tempo-icp-v2 is not graded again", async () => {
+    state.stageData = { icp: { rubricVersion: "tempo-icp-v1", status: "graded", note: "Old note.", score: 64, band: "developing", feedbackSeen: false } };
+    expect(await (await post({ attemptId: "attempt-1", fields: FIELDS })).json()).toEqual({ status: "graded", note: "Old note." });
+    expect(state.create).not.toHaveBeenCalled();
   });
 
   it("refuses an incomplete ICP or a missing attempt id", async () => {
@@ -228,38 +256,53 @@ describe("POST: grade once, then the note", () => {
 
 describe("GET and PATCH", () => {
   const graded = {
-    rubricVersion: "tempo-icp-v1",
-    fields: FIELDS,
-    criteria: [{ id: "industry", verdict: "met", evidence: "dental", gap: "", points: 20 }],
-    score: 64,
-    band: "developing",
-    note: "Saved note.",
+    rubricId: "tempo-icp",
+    rubricVersion: "tempo-icp-v2",
     status: "graded",
-    gradedAt: "2026-10-18T00:00:00.000Z",
+    mark: 6.4,
+    total: 64,
+    rows: [{ id: "industry", credit: 20, outcome: "met", checks: [] }],
+    flags: [],
+    note: "Saved note.",
+    gradedAt: "2026-12-07T00:00:00.000Z",
     feedbackSeen: false,
   };
 
-  it("GET returns only the note and its state (null before a review)", async () => {
+  const get = async (): Promise<unknown> =>
+    (await GET(new Request("http://localhost/api/student/icp-check?attemptId=attempt-1"))).json();
+
+  it("GET returns only the note and status (null before a review)", async () => {
     state.stageData = { icp: graded };
-    const res = await GET(new Request("http://localhost/api/student/icp-check?attemptId=attempt-1"));
-    expect(await res.json()).toEqual({ icp: { status: "graded", note: "Saved note.", feedbackSeen: false } });
+    expect(await get()).toEqual({ icp: { status: "graded", note: "Saved note." } });
     state.stageData = {};
-    expect(await (await GET(new Request("http://localhost/api/student/icp-check?attemptId=attempt-1"))).json()).toEqual({ icp: null });
+    expect(await get()).toEqual({ icp: null });
   });
 
-  it("GET reads an old pass/fail record without crashing", async () => {
+  it("GET reads records saved before tempo-icp-v2 without crashing", async () => {
+    state.stageData = { icp: { rubricVersion: "tempo-icp-v1", status: "ungraded", note: "Keep going.", score: null, feedbackSeen: true } };
+    expect(await get()).toEqual({ icp: { status: "pending", note: "Keep going." } });
     state.stageData = { icp: { originalText: "x", result: "affirmed", displayText: "Solid filter.", activeIcpText: "x", feedbackSeen: true } };
-    const res = await GET(new Request("http://localhost/api/student/icp-check?attemptId=attempt-1"));
-    expect(await res.json()).toEqual({ icp: { status: "ungraded", note: "Solid filter.", feedbackSeen: true } });
+    expect(await get()).toEqual({ icp: { status: "pending", note: "Solid filter." } });
   });
 
-  it("PATCH marks the note seen and keeps the grade; the response has no score", async () => {
+  it("PATCH marks the note seen and keeps the result; the response has only the note and status", async () => {
     state.stageData = { icp: graded, otherKey: "kept" };
     const res = await PATCH(
       new Request("http://localhost/api/student/icp-check", { method: "PATCH", body: JSON.stringify({ attemptId: "attempt-1", feedbackSeen: true }) })
     );
-    expect(await res.json()).toEqual({ icp: { status: "graded", note: "Saved note.", feedbackSeen: true } });
-    expect(savedIcp()).toMatchObject({ score: 64, band: "developing", feedbackSeen: true });
+    expect(await res.json()).toEqual({ icp: { status: "graded", note: "Saved note." } });
+    expect(savedIcp()).toEqual({ ...graded, feedbackSeen: true });
     expect(state.stageData.otherKey).toBe("kept");
+  });
+
+  it("PATCH on an old record keeps its shape; with no review it is refused", async () => {
+    const old = { originalText: "x", result: "corrected", displayText: "Sharper.", activeIcpText: "x", feedbackSeen: false };
+    state.stageData = { icp: old };
+    const patch = (): Promise<Response> =>
+      PATCH(new Request("http://localhost/api/student/icp-check", { method: "PATCH", body: JSON.stringify({ attemptId: "attempt-1", feedbackSeen: true }) }));
+    expect(await (await patch()).json()).toEqual({ icp: { status: "pending", note: "Sharper." } });
+    expect(savedIcp()).toEqual({ ...old, feedbackSeen: true });
+    state.stageData = {};
+    expect((await patch()).status).toBe(400);
   });
 });

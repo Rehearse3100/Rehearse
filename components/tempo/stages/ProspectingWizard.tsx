@@ -111,8 +111,7 @@ export function ProspectingWizard({
   // Submit needs every step's gate, not only the agent box: name the step still missing.
   const submitBlockedBy = !upcomingStepId && !testBypass ? firstIncompleteProspectingStep(state) : null;
   // The manager's note pops up over the ICP form until Continue to research marks it seen.
-  const isIcpNoteShowing =
-    currentStepId === "icp" && wizard.icpNote !== null && !wizard.icpNote.feedbackSeen;
+  const isIcpNoteShowing = currentStepId === "icp" && wizard.icpNote !== null && !wizard.isIcpNoteSeen;
   const forwardDisabled = upcomingStepId
     ? currentStepId === "select_lead"
       ? !selectLeadCanProceed || isConfirmingLead

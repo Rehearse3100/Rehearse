@@ -1,47 +1,30 @@
 /**
  * icp-check/route.ts
- * The Prospecting ICP review, graded once by Tempo's rubric (lib/tempo-icp-criteria.ts,
- * with lib/icp-grading.ts). POST: step A (gpt-4o, temperature 0, JSON schema)
- * grades each criterion with a quote and a gap; code checks the quotes, scores the
- * location range, the total and the band; step B (gpt-4o, temperature 0.4) writes
- * the manager note from the student's fields and those verdicts only; code checks
- * the note and falls back to one built from the verdicts. If step A fails the ICP
- * is saved "ungraded" with an encouraging note, so the student is never blocked.
- * The record goes to attempts.stage_data.icp; a graded record is never re-graded.
- * GET returns the note; PATCH marks it seen. Responses carry only the note and its
- * state, never the score, band or criteria.
+ * The Prospecting ICP review, graded once with the generic scoring engine
+ * (lib/server/scoring/grade.ts) and Tempo's ICP rubric
+ * (lib/server/scoring/rubrics/tempo-icp.ts). POST: one judge call decides each check,
+ * code computes every mark, and a second call writes the manager note (checked in code,
+ * with a code-built fallback). If the judge fails after its retry the review is saved
+ * "pending" with a neutral note, so the student is never blocked and never given a 0.
+ * The result record goes to attempts.stage_data.icp with feedbackSeen (false until the
+ * student clicks Continue); a graded record is never re-graded. GET returns the note;
+ * PATCH marks it seen. Every response carries only the note and its status
+ * (lib/icp-note.ts), never the mark, total, rows or flags.
  */
 
 import OpenAI from "openai";
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
-import {
-  buildFallbackNote,
-  buildGradingMessages,
-  buildGradingSchema,
-  buildNoteMessages,
-  checkManagerNote,
-  gradeIcp,
-  ICP_GRADE_TEMPERATURE,
-  ICP_GRADING_MODEL,
-  ICP_NOTE_MAX_TOKENS,
-  ICP_NOTE_TEMPERATURE,
-  parseGradingReply,
-  parseIcpGradeRecord,
-  splitLabelledText,
-  toIcpNoteView,
-  type IcpGradeRecord,
-  type IcpSizeCriterion,
-} from "@/lib/icp-grading";
+import { readIcpNoteView, type IcpNoteView } from "@/lib/icp-note";
 import { revalidateStudentAttemptSurfaces } from "@/lib/revalidate-student-progress";
+import { gradeSubmission } from "@/lib/server/scoring/grade";
+import type { ScoreResult } from "@/lib/server/scoring/marks";
+import { buildTempoIcpSubmission, TEMPO_ICP_RUBRIC } from "@/lib/server/scoring/rubrics/tempo-icp";
 import { createServiceClient } from "@/lib/supabase/server";
-import { TEMPO_ICP_NOTE_COPY, TEMPO_ICP_RUBRIC, TEMPO_TERRITORY_PLACES } from "@/lib/tempo-icp-criteria";
 import {
   DEFAULT_PROSPECTING_WIZARD_STATE,
-  formatIcpTextForFeedback,
   ICP_FORM_FIELD_KEYS,
   isIcpDefinitionComplete,
-  parseIcpLocationCount,
   type ProspectingWizardState,
 } from "@/lib/tempo-prospecting";
 
@@ -53,6 +36,9 @@ type PatchBody = {
 type IcpFormKey = (typeof ICP_FORM_FIELD_KEYS)[number];
 
 type IcpFormFields = Pick<ProspectingWizardState, IcpFormKey>;
+
+/** attempts.stage_data.icp: the engine's result record plus whether the student clicked Continue. */
+type SavedIcpReview = ScoreResult & { feedbackSeen: boolean };
 
 /** The longest text accepted for any ICP field (the form caps at 500). */
 const MAX_FIELD_CHARS = 500;
@@ -78,6 +64,11 @@ function readIcpFields(raw: unknown): IcpFormFields | null {
     return null;
   }
   return Object.fromEntries(ICP_FORM_FIELD_KEYS.map((key) => [key, fields[key]])) as IcpFormFields;
+}
+
+/** Only the note and its status: what every response carries. */
+function toResponseView(view: IcpNoteView): IcpNoteView {
+  return { status: view.status, note: view.note };
 }
 
 /**
@@ -116,7 +107,7 @@ async function loadOwnedAttempt(
  * Writes the record to attempts.stage_data.icp, re-reading stage_data first so
  * wizard autosaves made while grading ran are kept.
  */
-async function persistIcp(attemptId: string, studentId: string, icp: IcpGradeRecord): Promise<void> {
+async function persistIcp(attemptId: string, studentId: string, icp: Record<string, unknown>): Promise<void> {
   const latest = await loadOwnedAttempt(attemptId, studentId);
   const supabase = createServiceClient();
   const { error } = await supabase
@@ -149,116 +140,27 @@ async function loadDirectoryCompanyNames(simulationId: string | null): Promise<s
     .filter((name) => name.trim().length > 0);
 }
 
-const sizeCriterion = TEMPO_ICP_RUBRIC.criteria.find(
-  (criterion): criterion is IcpSizeCriterion => criterion.kind === "size"
-);
-
 /**
- * Grades the ICP (step A), then writes and checks the manager note (step B).
- * Step A failing gives the ungraded record; step B failing gives the fallback note.
+ * Grades the ICP with the engine. No API key means no model client, which the engine
+ * saves as "pending".
  */
-async function gradeAndWriteNote(fields: IcpFormFields, simulationId: string | null): Promise<IcpGradeRecord> {
-  const gradedAt = new Date().toISOString();
-  const ungraded: IcpGradeRecord = {
-    rubricVersion: TEMPO_ICP_RUBRIC.version,
-    fields: { ...fields },
-    criteria: [],
-    score: null,
-    band: null,
-    note: TEMPO_ICP_NOTE_COPY.ungradedNote,
-    status: "ungraded",
-    gradedAt,
-    feedbackSeen: false,
-  };
-
+async function gradeIcp(fields: IcpFormFields, simulationId: string | null): Promise<SavedIcpReview> {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) {
-    console.error("[icp-check] OPENAI_API_KEY missing — saving ungraded.");
-    return ungraded;
+    console.error("[icp-check] OPENAI_API_KEY missing — saving pending.");
   }
-  const openai = new OpenAI({ apiKey });
-  // Built server-side from the validated fields, so what is graded is what is saved.
-  const studentFields = splitLabelledText(
-    formatIcpTextForFeedback({ ...DEFAULT_PROSPECTING_WIZARD_STATE, ...fields })
-  );
-  const studentText = studentFields.map((field) => field.value).join("\n");
-
-  // ── Step A: grade ───
-  let graded: ReturnType<typeof gradeIcp>;
-  try {
-    const grading = buildGradingMessages(TEMPO_ICP_RUBRIC, studentFields);
-    const completion = await openai.chat.completions.create({
-      model: ICP_GRADING_MODEL,
-      temperature: ICP_GRADE_TEMPERATURE,
-      response_format: { type: "json_schema", json_schema: buildGradingSchema(TEMPO_ICP_RUBRIC) },
-      messages: [
-        { role: "system", content: grading.system },
-        { role: "user", content: grading.user },
-      ],
-    });
-    const verdicts = parseGradingReply(completion.choices[0]?.message?.content, TEMPO_ICP_RUBRIC);
-    if (!verdicts) {
-      console.error("[icp-check] grading reply unreadable — saving ungraded.");
-      return ungraded;
-    }
-    graded = gradeIcp({
-      rubric: TEMPO_ICP_RUBRIC,
-      verdicts,
-      studentText,
-      sizeMin: parseIcpLocationCount(fields.icpSizeMinLocations),
-      sizeMax: parseIcpLocationCount(fields.icpSizeMaxLocations),
-    });
-  } catch (err) {
-    console.error("[icp-check] grading failed — saving ungraded:", err);
-    return ungraded;
-  }
-
-  // ── Step B: manager note ───
-  let note = "";
-  try {
-    const noteMessages = buildNoteMessages({
-      copy: TEMPO_ICP_NOTE_COPY,
-      rubric: TEMPO_ICP_RUBRIC,
-      fields: studentFields,
-      criteria: graded.criteria,
-    });
-    const completion = await openai.chat.completions.create({
-      model: ICP_GRADING_MODEL,
-      temperature: ICP_NOTE_TEMPERATURE,
-      max_tokens: ICP_NOTE_MAX_TOKENS,
-      messages: [
-        { role: "system", content: noteMessages.system },
-        { role: "user", content: noteMessages.user },
-      ],
-    });
-    const draft = (completion.choices[0]?.message?.content ?? "").trim();
-    const problems = checkManagerNote(draft, {
-      minWords: TEMPO_ICP_NOTE_COPY.minWords,
-      maxWords: TEMPO_ICP_NOTE_COPY.maxWords,
-      realRange: [sizeCriterion?.realMin ?? 0, sizeCriterion?.realMax ?? 0],
-      forbiddenNames: [...TEMPO_TERRITORY_PLACES, ...(await loadDirectoryCompanyNames(simulationId))],
-    });
-    if (problems.length === 0) {
-      note = draft;
-    } else {
-      console.error("[icp-check] note failed checks — using fallback:", problems.join(", "));
-    }
-  } catch (err) {
-    console.error("[icp-check] note failed — using fallback:", err);
-  }
-
-  return {
-    ...ungraded,
-    criteria: graded.criteria,
-    score: graded.score,
-    band: graded.band,
-    note: note || buildFallbackNote(TEMPO_ICP_RUBRIC, graded.criteria, TEMPO_ICP_NOTE_COPY),
-    status: "graded",
-  };
+  const result = await gradeSubmission({
+    rubric: TEMPO_ICP_RUBRIC,
+    // Built server-side from the validated fields, so what is graded is what was checked.
+    submission: buildTempoIcpSubmission(fields),
+    openai: apiKey ? new OpenAI({ apiKey }) : null,
+    extraForbiddenTerms: await loadDirectoryCompanyNames(simulationId),
+  });
+  return { ...result, feedbackSeen: false };
 }
 
 /**
- * GET /api/student/icp-check?attemptId=… — the saved note, or null.
+ * GET /api/student/icp-check?attemptId=… — the saved note and status, or null.
  */
 export async function GET(request: Request): Promise<NextResponse> {
   const auth = await requireStudentApi();
@@ -277,8 +179,8 @@ export async function GET(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
     }
 
-    const icp = parseIcpGradeRecord(attempt.stage_data?.icp);
-    return NextResponse.json({ icp: icp ? toIcpNoteView(icp) : null });
+    const view = readIcpNoteView(attempt.stage_data?.icp);
+    return NextResponse.json({ icp: view ? toResponseView(view) : null });
   } catch (err) {
     console.error("[icp-check] GET failed:", err);
     return NextResponse.json({ error: "Could not load the ICP review." }, { status: 500 });
@@ -286,7 +188,8 @@ export async function GET(request: Request): Promise<NextResponse> {
 }
 
 /**
- * PATCH /api/student/icp-check — mark manager feedback as seen (Continue).
+ * PATCH /api/student/icp-check — mark manager feedback as seen (Continue). The saved
+ * record keeps its shape; only feedbackSeen changes.
  */
 export async function PATCH(request: Request): Promise<NextResponse> {
   const auth = await requireStudentApi();
@@ -306,18 +209,18 @@ export async function PATCH(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
     }
 
-    const existingIcp = parseIcpGradeRecord(attempt.stage_data?.icp);
-    if (!existingIcp) {
+    const saved = attempt.stage_data?.icp;
+    const view = readIcpNoteView(saved);
+    if (!view) {
       return NextResponse.json({ error: "ICP not submitted yet." }, { status: 400 });
     }
 
-    const next: IcpGradeRecord = { ...existingIcp, feedbackSeen: true };
-    await persistIcp(attemptId, auth.session.studentId, next);
+    await persistIcp(attemptId, auth.session.studentId, { ...(saved as Record<string, unknown>), feedbackSeen: true });
     revalidateStudentAttemptSurfaces({
       classId: attempt.class_id,
       simulationId: attempt.simulation_id,
     });
-    return NextResponse.json({ icp: toIcpNoteView(next) });
+    return NextResponse.json({ icp: toResponseView(view) });
   } catch (err) {
     console.error("[icp-check] PATCH failed:", err);
     return NextResponse.json({ error: "Could not update ICP state." }, { status: 500 });
@@ -325,9 +228,9 @@ export async function PATCH(request: Request): Promise<NextResponse> {
 }
 
 /**
- * POST /api/student/icp-check — { attemptId, icpText, fields }. Grades the ICP
- * once and returns the note; a graded record is returned as is. icpText is the
- * client's formatIcpTextForFeedback; the route rebuilds it from the fields.
+ * POST /api/student/icp-check — { attemptId, fields }. Grades the ICP once and
+ * returns the note and status; a graded record is returned as is. Any icpText in
+ * the body is ignored: the route grades the validated fields.
  */
 export async function POST(request: Request): Promise<NextResponse> {
   const auth = await requireStudentApi();
@@ -350,19 +253,19 @@ export async function POST(request: Request): Promise<NextResponse> {
     }
 
     // Grade once: a graded record is returned without calling a model again.
-    const existing = parseIcpGradeRecord(attempt.stage_data?.icp);
+    const existing = readIcpNoteView(attempt.stage_data?.icp);
     if (existing?.status === "graded") {
-      return NextResponse.json(toIcpNoteView(existing));
+      return NextResponse.json(toResponseView(existing));
     }
 
-    const icp = await gradeAndWriteNote(fields, attempt.simulation_id);
+    const icp = await gradeIcp(fields, attempt.simulation_id);
     await persistIcp(attemptId, auth.session.studentId, icp);
     revalidateStudentAttemptSurfaces({
       classId: attempt.class_id,
       simulationId: attempt.simulation_id,
     });
 
-    return NextResponse.json(toIcpNoteView(icp));
+    return NextResponse.json(toResponseView(icp));
   } catch (err) {
     console.error("[icp-check] POST failed:", err);
     return NextResponse.json({ error: "Could not review your ICP." }, { status: 500 });

@@ -6,7 +6,7 @@
 
 import type { ChatMessage } from "@/types";
 import { DATA_ROOM_CHAT_STORAGE_PREFIX } from "@/lib/data-room-chat-config";
-import { parseIcpGradeRecord } from "@/lib/icp-grading";
+import { isIcpNoteSeen } from "@/lib/icp-note";
 
 export type ProspectingStepId =
   | "onboarding"
@@ -401,8 +401,7 @@ export function normalizeProspectingWizardState(
       ? companyChats[selectedCompanyId]
       : legacyMessages;
 
-  const icpRecord = parseIcpGradeRecord(anyRaw.icp);
-  const icpDone = icpRecord?.feedbackSeen === true;
+  const icpDone = isIcpNoteSeen(anyRaw.icp);
   const icpFields = readIcpFormFields(anyRaw);
   const icpStepComplete = isIcpDefinitionComplete({
     ...DEFAULT_PROSPECTING_WIZARD_STATE,
