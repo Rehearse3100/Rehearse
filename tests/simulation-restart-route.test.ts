@@ -4,7 +4,8 @@
  * since 2026-11-08 restart keeps the attempt's Data Room chat count
  * (data_room_chat_usage), so the 300-question cap isn't reset (the attempt id stays
  * the same). Everything else restart does is unchanged: it clears the stage scores
- * and CRM rows, resets the attempt to lead_gen, and returns the same attempt id. Fake
+ * and CRM rows, resets the attempt to lead_gen (stage_data cleared, which drops the
+ * first target selection, with the selection counter), and returns the same attempt id. Fake
  * database (records every delete and update), mocked session; no network, no live
  * database.
  */
@@ -115,6 +116,14 @@ describe("restart", () => {
         eqs: [["id", "attempt-1"]],
       },
     ]);
+  });
+
+  it("clears the first target selection in the same write that resets the selection counter", async () => {
+    await restart();
+    const reset = state.writes.find((write) => write.table === "attempts" && write.kind === "update");
+    // stage_data null drops stage_data.targetSelection (and the Prospecting grades) with lead_selection_attempts.
+    expect(reset?.payload).toMatchObject({ stage_data: null, lead_selection_attempts: 0 });
+    expect(state.writes.filter((write) => write.table === "attempts")).toHaveLength(1);
   });
 
   it("a missing crm_leads table still doesn't block it (unchanged)", async () => {

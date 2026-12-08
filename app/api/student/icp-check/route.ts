@@ -2,69 +2,28 @@
  * icp-check/route.ts
  * The Prospecting ICP review, graded once with the generic scoring engine
  * (lib/server/scoring/grade.ts) and Tempo's ICP rubric
- * (lib/server/scoring/rubrics/tempo-icp.ts). POST: one judge call decides each check,
- * code computes every mark, and a second call writes the manager note (checked in code,
- * with a code-built fallback). If the judge fails after its retry the review is saved
- * "pending" with a neutral note, so the student is never blocked and never given a 0.
- * The result record goes to attempts.stage_data.icp with feedbackSeen (false until the
- * student clicks Continue); a graded record is never re-graded. GET returns the note;
- * PATCH marks it seen. Every response carries only the note and its status
- * (lib/icp-note.ts), never the mark, total, rows or flags.
+ * (lib/server/scoring/rubrics/tempo-icp.ts), through lib/server/tempo-prospecting-grading.ts
+ * (which complete-stage also uses to grade a still-pending ICP once more at submit).
+ * POST: one judge call decides each check, code computes every mark, and a second call
+ * writes the manager note (checked in code, with a code-built fallback). If the judge
+ * fails after its retry the review is saved "pending" with a neutral note, so the student
+ * is never blocked and never given a 0. The result record goes to attempts.stage_data.icp
+ * with feedbackSeen (false until the student clicks Continue); a graded record is never
+ * re-graded. GET returns the note; PATCH marks it seen. Every response carries only the
+ * note and its status (lib/icp-note.ts), never the mark, total, rows or flags.
  */
 
-import OpenAI from "openai";
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import { readIcpNoteView, type IcpNoteView } from "@/lib/icp-note";
 import { revalidateStudentAttemptSurfaces } from "@/lib/revalidate-student-progress";
-import { gradeSubmission } from "@/lib/server/scoring/grade";
-import type { ScoreResult } from "@/lib/server/scoring/marks";
-import { buildTempoIcpSubmission, TEMPO_ICP_RUBRIC } from "@/lib/server/scoring/rubrics/tempo-icp";
+import { createScoringClient, gradeTempoIcp, readIcpFields } from "@/lib/server/tempo-prospecting-grading";
 import { createServiceClient } from "@/lib/supabase/server";
-import {
-  DEFAULT_PROSPECTING_WIZARD_STATE,
-  ICP_FORM_FIELD_KEYS,
-  isIcpDefinitionComplete,
-  type ProspectingWizardState,
-} from "@/lib/tempo-prospecting";
 
 type PatchBody = {
   attemptId?: string;
   feedbackSeen?: boolean;
 };
-
-type IcpFormKey = (typeof ICP_FORM_FIELD_KEYS)[number];
-
-type IcpFormFields = Pick<ProspectingWizardState, IcpFormKey>;
-
-/** attempts.stage_data.icp: the engine's result record plus whether the student clicked Continue. */
-type SavedIcpReview = ScoreResult & { feedbackSeen: boolean };
-
-/** The longest text accepted for any ICP field (the form caps at 500). */
-const MAX_FIELD_CHARS = 500;
-
-/**
- * The ICP form fields from the request body, or null unless every field is a
- * string and they pass the ICP step's own completeness check.
- */
-function readIcpFields(raw: unknown): IcpFormFields | null {
-  if (!raw || typeof raw !== "object") {
-    return null;
-  }
-  const source = raw as Record<string, unknown>;
-  const fields = { ...DEFAULT_PROSPECTING_WIZARD_STATE } as ProspectingWizardState;
-  for (const key of ICP_FORM_FIELD_KEYS) {
-    const value = source[key];
-    if (typeof value !== "string") {
-      return null;
-    }
-    (fields as Record<IcpFormKey, string>)[key] = value.slice(0, MAX_FIELD_CHARS);
-  }
-  if (!isIcpDefinitionComplete(fields)) {
-    return null;
-  }
-  return Object.fromEntries(ICP_FORM_FIELD_KEYS.map((key) => [key, fields[key]])) as IcpFormFields;
-}
 
 /** Only the note and its status: what every response carries. */
 function toResponseView(view: IcpNoteView): IcpNoteView {
@@ -118,45 +77,6 @@ async function persistIcp(attemptId: string, studentId: string, icp: Record<stri
   if (error) {
     throw error;
   }
-}
-
-/** The simulation's public directory company names (the note must never name one); empty when unavailable. */
-async function loadDirectoryCompanyNames(simulationId: string | null): Promise<string[]> {
-  if (!simulationId) {
-    return [];
-  }
-  const supabase = createServiceClient();
-  const { data, error } = await supabase
-    .from("crm_prospect_directory")
-    .select("company_name")
-    .eq("simulation_id", simulationId)
-    .eq("is_active", true);
-  if (error) {
-    console.error("[icp-check] company names", error);
-    return [];
-  }
-  return (data ?? [])
-    .map((row) => (typeof row.company_name === "string" ? row.company_name : ""))
-    .filter((name) => name.trim().length > 0);
-}
-
-/**
- * Grades the ICP with the engine. No API key means no model client, which the engine
- * saves as "pending".
- */
-async function gradeIcp(fields: IcpFormFields, simulationId: string | null): Promise<SavedIcpReview> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    console.error("[icp-check] OPENAI_API_KEY missing — saving pending.");
-  }
-  const result = await gradeSubmission({
-    rubric: TEMPO_ICP_RUBRIC,
-    // Built server-side from the validated fields, so what is graded is what was checked.
-    submission: buildTempoIcpSubmission(fields),
-    openai: apiKey ? new OpenAI({ apiKey }) : null,
-    extraForbiddenTerms: await loadDirectoryCompanyNames(simulationId),
-  });
-  return { ...result, feedbackSeen: false };
 }
 
 /**
@@ -258,7 +178,14 @@ export async function POST(request: Request): Promise<NextResponse> {
       return NextResponse.json(toResponseView(existing));
     }
 
-    const icp = await gradeIcp(fields, attempt.simulation_id);
+    // No API key means no model client, which the engine saves as "pending".
+    const icp = await gradeTempoIcp({
+      supabase: createServiceClient(),
+      openai: createScoringClient("icp-check"),
+      fields,
+      simulationId: attempt.simulation_id,
+      feedbackSeen: false,
+    });
     await persistIcp(attemptId, auth.session.studentId, icp);
     revalidateStudentAttemptSurfaces({
       classId: attempt.class_id,

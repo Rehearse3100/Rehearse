@@ -5,9 +5,11 @@
  * row outcomes, weights that must add up to 100, a failed judge saved as "pending" (never
  * a 0), the note writer's input (no statement, weight, needed fact, level or mark), a
  * note with a forbidden term, a fake quote or check text replaced by the code-built note,
- * a prompt-injection submission kept inside the judge's delimiters as data, every module
- * refusing to load in a browser, and Tempo's ICP rubric itself (well formed, today's
- * weights and size rule, coaching and notes that give nothing away).
+ * what a note covers (at most one strength and the two highest-weight rows not met; two
+ * quoted strengths and no criticism when every row is met; the same for the code-built
+ * note), a prompt-injection submission kept inside the judge's delimiters as data, every
+ * module refusing to load in a browser, and Tempo's ICP rubric itself (well formed,
+ * today's weights and size rule, coaching and notes that give nothing away).
  */
 
 import type OpenAI from "openai";
@@ -21,8 +23,8 @@ import {
   SUBMISSION_END,
   SUBMISSION_START,
 } from "@/lib/server/scoring/judge";
-import { isQuoteInSubmission, outcomeFor, scoreSubmission, type JudgeVerdict } from "@/lib/server/scoring/marks";
-import { buildCodeNote, findNoteProblems, NOTE_MAX_WORDS, NOTE_MIN_WORDS } from "@/lib/server/scoring/note";
+import { isQuoteInSubmission, outcomeFor, planNote, scoreSubmission, type JudgeVerdict } from "@/lib/server/scoring/marks";
+import { buildCodeNote, buildNoteMessages, findNoteProblems, NOTE_MAX_WORDS, quotedPhrases } from "@/lib/server/scoring/note";
 import {
   aiChecksOf,
   cleanSubmission,
@@ -179,7 +181,7 @@ describe("marks: code computes every number", () => {
     expect(scored.total).toBe(59.25);
     expect(scored.mark).toBe(5.9);
     expect(scored.flags).toEqual([]);
-    expect(scored.verifiedQuotes).toEqual(["Raise $500", "library chairs"]);
+    expect(scored.quotesByRow).toEqual({ goal: ["Raise $500", "library chairs"], plan: [] });
   });
 
   it("all yes is 100 and a mark of 10; all no is 0", () => {
@@ -221,7 +223,7 @@ describe("marks: code computes every number", () => {
     ]);
     expect(scored.rows[0]).toMatchObject({ credit: 0, outcome: "missing" });
     expect(scored.flags).toEqual(["quote-not-found:goal_named", "quote-not-found:goal_reason"]);
-    expect(scored.verifiedQuotes).toEqual(["Ms. Lee"]);
+    expect(scored.quotesByRow).toEqual({ goal: [], plan: ["Ms. Lee"] });
   });
 
   it("quotes match case-insensitively with whitespace collapsed, inside one field only", () => {
@@ -373,7 +375,7 @@ describe("the judge", () => {
 // ── The manager note ───
 
 describe("the manager note", () => {
-  it("the note writer receives only the submission, the verified quotes and the coaching sentences", async () => {
+  it("the note writer receives only the submission, the strength's verified quotes and the picked coaching sentences", async () => {
     const { client, create } = fakeOpenAi([judgeReply(SPLIT_VERDICTS), GOOD_NOTE]);
     const result = await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: client });
     expect(result.note).toBe(GOOD_NOTE);
@@ -410,9 +412,11 @@ describe("the manager note", () => {
     const { client } = fakeOpenAi([judgeReply(SPLIT_VERDICTS), badNote]);
     const result = await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: client });
     expect(result.status).toBe("graded");
-    expect(result.note).toBe(buildCodeNote(RUBRIC.note, [RUBRIC.rows[0]!.coaching.met, RUBRIC.rows[1]!.coaching.partial]));
+    const plan = { strengths: [{ coaching: RUBRIC.rows[0]!.coaching.met, quotes: ["Raise $500", "library chairs"] }], gaps: [RUBRIC.rows[1]!.coaching.partial] };
+    expect(result.note).toBe(buildCodeNote(RUBRIC.note, plan, RUBRIC.forbiddenTerms));
+    // The strength quotes the student's shortest verified phrase (the first on a tie).
     expect(result.note).toBe(
-      "Thanks for the plan. Your goal is clear and easy to rally people around. Your plan has gaps; walk through the day hour by hour.\n\nNext, pick a date."
+      'Thanks for the plan. Your goal is clear and easy to rally people around. You wrote "Raise $500". Your plan has gaps; walk through the day hour by hour.\n\nNext, pick a date.'
     );
     expect(result.flags).toEqual([`note-code-built:${problem}`]);
     expect(result.total).toBe(59.25);
@@ -438,6 +442,92 @@ describe("the manager note", () => {
   });
 });
 
+// ── What the note covers ───
+
+describe("the note covers at most one strength and the two highest-weight gaps", () => {
+  /** A scored result for Tempo's ICP rubric with the given outcomes (row order) and quotes. */
+  const scoredIcp = (
+    outcomes: RowOutcome[],
+    quotes: Record<string, string[]>
+  ): { rows: Array<{ id: string; credit: number; outcome: RowOutcome; checks: [] }>; quotesByRow: Record<string, string[]> } => ({
+    rows: TEMPO_ICP_RUBRIC.rows.map((row, i) => ({ id: row.id, credit: 0, outcome: outcomes[i]!, checks: [] })),
+    quotesByRow: quotes,
+  });
+  const [industry, decisionMaker, size, signals, disqualifiers] = TEMPO_ICP_RUBRIC.rows;
+
+  it("one strength (a met row with the student's words first, then weight) and the two highest-weight rows not met; the rest is left out", () => {
+    // industry 20 met (quoted), decision maker 15 partial, size 15 met (code, no quote), signals 25 missing, disqualifiers 25 partial.
+    const plan = planNote(
+      TEMPO_ICP_RUBRIC,
+      scoredIcp(["met", "partial", "met", "missing", "partial"], { industry: ["dental groups"], size: [] })
+    );
+    expect(plan).toEqual({
+      strengths: [{ coaching: industry!.coaching.met, quotes: ["dental groups"] }],
+      gaps: [signals!.coaching.missing, disqualifiers!.coaching.partial],
+    });
+    // The decision-maker gap (weight 15) and the size strength are left out.
+    const note = buildCodeNote(TEMPO_ICP_RUBRIC.note, plan);
+    expect(note).not.toContain(decisionMaker!.coaching.partial);
+    expect(note).not.toContain(size!.coaching.met);
+    expect(note).toContain(`${industry!.coaching.met} You wrote "dental groups".`);
+  });
+
+  it("no met row: no strength, still only two gaps", () => {
+    const plan = planNote(TEMPO_ICP_RUBRIC, scoredIcp(["missing", "missing", "partial", "partial", "missing"], {}));
+    expect(plan.strengths).toEqual([]);
+    expect(plan.gaps).toEqual([signals!.coaching.partial, disqualifiers!.coaching.missing]);
+  });
+
+  it("every row met: two strengths, each quoting the student, and no criticism (model prompt and code-built note)", async () => {
+    const allYes: Array<[string, CheckLevel, string]> = [
+      ["goal_named", "yes", "Raise $500"],
+      ["goal_reason", "yes", "library chairs"],
+      ["plan_bakers", "yes", "Ms. Lee and the Year 5 parents"],
+    ];
+    const { client, create } = fakeOpenAi([judgeReply(allYes), new Error("timeout")]);
+    const result = await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: client });
+    expect(result.rows.map((row) => row.outcome)).toEqual(["met", "met"]);
+
+    // The model is told to name the strengths only.
+    const messages = requestOf(create, 1).messages as Array<{ role: string; content: string }>;
+    const system = messages[0]?.content ?? "";
+    const user = messages[1]?.content ?? "";
+    expect(system).toContain("Everything you are given is a strength: add no criticism and nothing for them to fix.");
+    expect(system).not.toContain("points to work on");
+    expect(user).toContain(`What they did well:\n- ${RUBRIC.rows[1]!.coaching.met}\n- ${RUBRIC.rows[0]!.coaching.met}`);
+    expect(user).toContain("What to work on:\n- (none)");
+    for (const row of RUBRIC.rows) {
+      expect(user).not.toContain(row.coaching.partial);
+      expect(user).not.toContain(row.coaching.missing);
+    }
+
+    // The code-built note names both, quoting the student's words, and nothing to fix.
+    expect(result.note).toBe(
+      'Thanks for the plan. Your plan covers the people and the space you need. You wrote "Ms. Lee and the Year 5 parents". Your goal is clear and easy to rally people around. You wrote "Raise $500".\n\nNext, pick a date.'
+    );
+    expect(quotedPhrases(result.note)).toHaveLength(2);
+    expect(findNoteProblems(result.note, { submission: SUBMISSION, forbiddenTerms: RUBRIC.forbiddenTerms, protectedTexts: [] })).toEqual([]);
+  });
+
+  it("with gaps, the model is told to cover only the one strength and the points given", () => {
+    const { system, user } = buildNoteMessages(RUBRIC.note, {
+      submission: SUBMISSION,
+      strengths: [{ coaching: "A strength.", quotes: ["Raise $500"] }],
+      gaps: ["Gap one.", "Gap two."],
+    });
+    expect(system).toContain("1. The one strength you are given, quoting their own words.");
+    expect(system).toContain("2. The points to work on, in your own words, ending with a question that makes them think.");
+    expect(system).toContain("Cover only what you are given: name no other strengths and raise no other points to work on.");
+    expect(user).toContain('Phrases from their submission you may quote:\n- "Raise $500"');
+    expect(user).toContain("What they did well:\n- A strength.\n\nWhat to work on:\n- Gap one.\n- Gap two.");
+  });
+
+  it("the code-built note never quotes a phrase with a forbidden term", () => {
+    const plan = { strengths: [{ coaching: "A strength.", quotes: ["bakeries in Springfield"] }], gaps: [] };
+    expect(buildCodeNote(RUBRIC.note, plan, RUBRIC.forbiddenTerms)).toBe("Thanks for the plan. A strength.\n\nNext, pick a date.");
+  });
+});
+
 // ── Server only ───
 
 describe("the engine stays on the server", () => {
@@ -448,6 +538,9 @@ describe("the engine stays on the server", () => {
     ["note", () => import("@/lib/server/scoring/note")],
     ["grade", () => import("@/lib/server/scoring/grade")],
     ["rubrics/tempo-icp", () => import("@/lib/server/scoring/rubrics/tempo-icp")],
+    ["rubrics/tempo-opening-message", () => import("@/lib/server/scoring/rubrics/tempo-opening-message")],
+    ["rubrics/tempo-prospecting", () => import("@/lib/server/scoring/rubrics/tempo-prospecting")],
+    ["lib/server/tempo-prospecting-grading", () => import("@/lib/server/tempo-prospecting-grading")],
   ])("%s refuses to load where a browser window exists", async (_name, load) => {
     vi.resetModules();
     vi.stubGlobal("window", {});
@@ -559,23 +652,28 @@ describe("Tempo's ICP rubric", () => {
     expect(findNoteProblems(TEMPO_ICP_RUBRIC.note.pending, noteRules)).toEqual([]);
   });
 
-  it("the code-built note is 80 to 140 words and passes the note checks for every combination of outcomes", () => {
+  it("for every combination of outcomes, the code-built note covers at most one strength and two gaps (two strengths when all met), stays within 140 words and passes the note checks", () => {
     const outcomes: RowOutcome[] = ["met", "partial", "missing"];
     let combinations: RowOutcome[][] = [[]];
     for (let i = 0; i < rows.length; i++) {
       combinations = combinations.flatMap((prefix) => outcomes.map((outcome) => [...prefix, outcome]));
     }
     expect(combinations).toHaveLength(243);
+    const submission = { fields: [{ id: "icpTargetVerticals", label: "Target industry", value: "Multi-location dental groups" }] };
+    // Every AI row quotes the student; the size row is a code check, so it has no quote.
+    const quotesByRow = Object.fromEntries(rows.map((row) => [row.id, row.id === "size" ? [] : ["dental groups"]]));
     for (const combination of combinations) {
-      const order: RowOutcome[] = ["met", "partial", "missing"];
-      const coaching = order.flatMap((outcome) =>
-        rows.filter((_row, i) => combination[i] === outcome).map((row) => row.coaching[outcome])
-      );
-      const note = buildCodeNote(TEMPO_ICP_RUBRIC.note, coaching);
-      const count = countWords(note);
-      expect(count, combination.join(",")).toBeGreaterThanOrEqual(NOTE_MIN_WORDS);
-      expect(count, combination.join(",")).toBeLessThanOrEqual(NOTE_MAX_WORDS);
-      expect(findNoteProblems(note, noteRules), combination.join(",")).toEqual([]);
+      const label = combination.join(",");
+      const plan = planNote(TEMPO_ICP_RUBRIC, {
+        rows: rows.map((row, i) => ({ id: row.id, credit: 0, outcome: combination[i]!, checks: [] })),
+        quotesByRow,
+      });
+      const unmet = combination.filter((outcome) => outcome !== "met").length;
+      expect(plan.gaps, label).toHaveLength(Math.min(unmet, 2));
+      expect(plan.strengths, label).toHaveLength(unmet === 0 ? 2 : combination.includes("met") ? 1 : 0);
+      const note = buildCodeNote(TEMPO_ICP_RUBRIC.note, plan, TEMPO_ICP_RUBRIC.forbiddenTerms);
+      expect(countWords(note), label).toBeLessThanOrEqual(NOTE_MAX_WORDS);
+      expect(findNoteProblems(note, { ...noteRules, submission }), label).toEqual([]);
     }
   });
 

@@ -16,12 +16,14 @@ type CompleteStageResult = {
  * Saves a stage score and advances the attempt to the next stage.
  * For Tempo stages the server replies with badgesPending: true, and badge grading
  * is started in the background (never awaited, never throws).
+ * score and feedback are undefined (left out of the request) for Tempo Prospecting,
+ * which the server scores itself.
  */
 export async function completeStage(
   attemptId: string,
   stage: SimulationStage,
-  score: number,
-  feedback: string,
+  score: number | undefined,
+  feedback: string | undefined,
   transcript: string
 ): Promise<CompleteStageResult> {
   const res = await fetch("/api/student/complete-stage", {

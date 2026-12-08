@@ -5,11 +5,20 @@
  * Tempo attempts save badges as 'pending' and reply with badgesPending: true;
  * the browser then calls POST /api/student/grade-badges. Legacy attempts still
  * grade badges inline here.
+ * Tempo Prospecting is scored here, on the server (lib/server/tempo-prospecting-grading.ts):
+ * the ICP is graded once more if it is still pending, the opening message is graded, and
+ * the Prospecting score (the weighted ICP, opening-message and target-selection marks) is
+ * saved as stage_scores.score with a fixed feedback sentence; any score or feedback the
+ * browser sends for it is ignored. The records and the breakdown go to attempts.stage_data
+ * (icp, openingMessageReview, prospectingScore) and never into the response. Every other
+ * stage keeps the browser's score and feedback as before.
  */
 
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import { readIcpNoteView } from "@/lib/icp-note";
+import { TEMPO_PROSPECTING_SCORING } from "@/lib/server/scoring/rubrics/tempo-prospecting";
+import { gradeTempoProspectingSubmission } from "@/lib/server/tempo-prospecting-grading";
 import { getNextStage } from "@/lib/stages";
 import { createServiceClient } from "@/lib/supabase/server";
 import { isTempoAttempt, readJoinedSimulationTitle } from "@/lib/tempo-attempt";
@@ -40,6 +49,22 @@ type StageScoreUpsert = {
 };
 
 /**
+ * The opening message that was submitted: the transcript's openingMessage, else the
+ * draft saved in stage_data, else "".
+ */
+function readSubmittedOpeningMessage(transcript: string, stageData: Record<string, unknown>): string {
+  try {
+    const parsed = transcript.trim() ? (JSON.parse(transcript) as unknown) : null;
+    if (parsed && typeof parsed === "object" && typeof (parsed as Record<string, unknown>).openingMessage === "string") {
+      return (parsed as Record<string, string>).openingMessage;
+    }
+  } catch {
+    /* not JSON: fall back to the saved draft */
+  }
+  return typeof stageData.openingMessage === "string" ? stageData.openingMessage : "";
+}
+
+/**
  * Upserts a stage score and updates attempt progress for the logged-in student.
  */
 export async function POST(request: Request): Promise<NextResponse> {
@@ -51,8 +76,11 @@ export async function POST(request: Request): Promise<NextResponse> {
   try {
     const body = (await request.json()) as CompleteStageBody;
     const { attemptId, stage, score, feedback, transcript } = body;
+    const clientScore = score !== undefined && feedback ? { score, feedback } : null;
 
-    if (!attemptId || !stage || score === undefined || !feedback || transcript === undefined) {
+    // Score and feedback come from the browser for every stage but Tempo Prospecting,
+    // which is only known once the attempt is loaded.
+    if (!attemptId || !stage || transcript === undefined || (stage !== "prospecting" && !clientScore)) {
       return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
     }
 
@@ -69,6 +97,51 @@ export async function POST(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
     }
 
+    // Tempo is decided from the DB row, never the request.
+    const isTempo = isTempoAttempt(
+      attempt.class_id,
+      attempt.simulation_id,
+      readJoinedSimulationTitle(attempt.simulations)
+    );
+    let stageData = (attempt.stage_data ?? {}) as Record<string, unknown>;
+    let stageScore = clientScore;
+
+    // Tempo Prospecting: graded and scored here; the browser's score is ignored.
+    if (stage === "prospecting" && isTempo) {
+      const grades = await gradeTempoProspectingSubmission({
+        supabase,
+        attemptId,
+        simulationId: (attempt.simulation_id as string | null) ?? null,
+        stageData,
+        openingMessage: readSubmittedOpeningMessage(typeof transcript === "string" ? transcript : "", stageData),
+      });
+      const gradesPatch: Record<string, unknown> = {
+        ...(grades.regradedIcp ? { icp: grades.regradedIcp } : {}),
+        openingMessageReview: grades.openingMessageReview,
+        prospectingScore: grades.prospectingScore,
+      };
+      // Re-read stage_data so wizard autosaves made while grading ran are kept.
+      const { data: latest } = await supabase.from("attempts").select("stage_data").eq("id", attemptId).single();
+      const latestStageData = ((latest?.stage_data as Record<string, unknown> | null) ?? stageData) as Record<string, unknown>;
+      const { error: gradesError } = await supabase
+        .from("attempts")
+        .update({ stage_data: { ...latestStageData, ...gradesPatch } })
+        .eq("id", attemptId);
+      if (gradesError) {
+        console.error("[complete-stage] could not save the Prospecting grades:", gradesError);
+        return NextResponse.json({ error: "Could not save stage progress." }, { status: 500 });
+      }
+      stageData = { ...latestStageData, ...gradesPatch };
+      if (grades.prospectingScore.score === null) {
+        console.error("[complete-stage] no Prospecting part has a mark yet; saving 0 (see stage_data.prospectingScore.missing).");
+      }
+      stageScore = { score: grades.prospectingScore.score ?? 0, feedback: TEMPO_PROSPECTING_SCORING.feedback };
+    }
+
+    if (!stageScore) {
+      return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
+    }
+
     // Ensure the prospecting transcript carries the ICP review (rubric version,
     // status and the manager note) from stage_data.icp, even if the client omitted
     // it. The mark, total, rows and flags stay in stage_data only.
@@ -79,7 +152,6 @@ export async function POST(request: Request): Promise<NextResponse> {
           typeof transcript === "string" && transcript.trim()
             ? (JSON.parse(transcript) as Record<string, unknown>)
             : {};
-        const stageData = (attempt.stage_data ?? {}) as Record<string, unknown>;
         const icpView = readIcpNoteView(stageData.icp);
         if (icpView && !parsed.icp) {
           const { rubricVersion } = stageData.icp as Record<string, unknown>;
@@ -135,14 +207,8 @@ export async function POST(request: Request): Promise<NextResponse> {
       stage === "presentation" ||
       stage === "close";
     // Tempo attempts grade badges after this save (grade-badges route), so Submit
-    // never waits on OpenAI. Tempo is decided from the DB row, never the request.
-    const defersBadges =
-      isBadgeStage &&
-      isTempoAttempt(
-        attempt.class_id,
-        attempt.simulation_id,
-        readJoinedSimulationTitle(attempt.simulations)
-      );
+    // never waits on the badge grader.
+    const defersBadges = isBadgeStage && isTempo;
 
     let badgesEarned: string[] = [];
     if (isBadgeStage && !defersBadges) {
@@ -166,8 +232,8 @@ export async function POST(request: Request): Promise<NextResponse> {
     const scoreRow: StageScoreUpsert = {
       attempt_id: attemptId,
       stage,
-      score,
-      feedback,
+      score: stageScore.score,
+      feedback: stageScore.feedback,
       transcript: transcriptToStore,
       badges_earned: badgesEarned,
       ...(defersBadges

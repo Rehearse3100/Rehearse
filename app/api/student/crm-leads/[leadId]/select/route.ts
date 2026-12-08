@@ -2,19 +2,68 @@
  * crm-leads/[leadId]/select/route.ts
  * POST — fuzzy-validate Lead identity and mark it as the selected target.
  * Returns a manager note tailored to a wrong company or wrong contact.
+ * Every selection try (one that reaches the identity check) adds one to
+ * attempts.lead_selection_attempts, and the first try's outcome is saved once in
+ * attempts.stage_data.targetSelection with its mark from
+ * lib/server/scoring/rubrics/tempo-prospecting.ts (later tries only update the count).
+ * The responses carry no mark.
  */
 
 import { NextResponse } from "next/server";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireStudentApi } from "@/lib/api-auth";
+import { recordFirstOutcome } from "@/lib/server/scoring/marks";
+import { TEMPO_PROSPECTING_SCORING, type TargetSelectionOutcome } from "@/lib/server/scoring/rubrics/tempo-prospecting";
 import { createServiceClient } from "@/lib/supabase/server";
 import {
   syncLeadToAccountAndContact,
   validateLeadIdentity,
+  type LeadValidationResult,
 } from "@/lib/tempo-lead-conversion";
 
 type RouteContext = {
   params: { leadId: string };
 };
+
+/** The scoring outcome of one selection try. */
+function selectionOutcome(validation: LeadValidationResult): TargetSelectionOutcome {
+  if (validation.success) {
+    return "correct";
+  }
+  return validation.reason === "company" ? "wrongCompany" : "wrongContact";
+}
+
+/**
+ * Counts this try and saves stage_data.targetSelection: the first try's outcome and mark
+ * stay as first recorded; attempts is the new count. A failed write is logged, not
+ * returned, so the response stays as it was.
+ */
+async function recordSelectionTry(
+  supabase: SupabaseClient,
+  attempt: { id: string; stage_data: unknown; lead_selection_attempts: unknown },
+  outcome: TargetSelectionOutcome
+): Promise<void> {
+  const count = (typeof attempt.lead_selection_attempts === "number" ? attempt.lead_selection_attempts : 0) + 1;
+  const stageData = attempt.stage_data && typeof attempt.stage_data === "object" ? (attempt.stage_data as Record<string, unknown>) : {};
+  const targetSelection = recordFirstOutcome(
+    stageData.targetSelection,
+    outcome,
+    TEMPO_PROSPECTING_SCORING.targetSelectionMarks,
+    count,
+    new Date()
+  );
+  try {
+    const { error } = await supabase
+      .from("attempts")
+      .update({ lead_selection_attempts: count, stage_data: { ...stageData, targetSelection } })
+      .eq("id", attempt.id);
+    if (error) {
+      console.error("[crm-leads/select] could not record the selection try:", error);
+    }
+  } catch (err) {
+    console.error("[crm-leads/select] could not record the selection try:", err);
+  }
+}
 
 const WRONG_COMPANY_NOTE =
   "Let’s focus this opportunity on Summit Dental Group. That’s the account I want us to pursue. Update the company on your lead and try again.";
@@ -61,7 +110,7 @@ export async function POST(
     const attemptId = lead.attempt_id as string;
     const { data: attempt } = await supabase
       .from("attempts")
-      .select("id")
+      .select("id, stage_data, lead_selection_attempts")
       .eq("id", attemptId)
       .eq("student_id", auth.session.studentId)
       .maybeSingle();
@@ -80,6 +129,15 @@ export async function POST(
     const validation = validateLeadIdentity(
       String(lead.company_name ?? ""),
       String(lead.contact_name ?? "")
+    );
+    await recordSelectionTry(
+      supabase,
+      {
+        id: attempt.id as string,
+        stage_data: attempt.stage_data,
+        lead_selection_attempts: attempt.lead_selection_attempts,
+      },
+      selectionOutcome(validation)
     );
 
     if (!validation.success) {

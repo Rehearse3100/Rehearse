@@ -120,10 +120,14 @@ const JUDGE_REPLY = JSON.stringify({
 const words = (count: number): string => Array.from({ length: count }, (_, i) => `word${i}`).join(" ");
 const GOOD_NOTE = `You wrote "Director of Operations who owns scheduling", which is exactly who to call. ${words(70)} What would make you walk away?`;
 
-/** The code-built note for these verdicts: industry, decision maker, size and signals met; disqualifiers partial. */
+/**
+ * The code-built note for these verdicts (industry, decision maker, size and signals met;
+ * disqualifiers partial): one strength, the highest-weight met row the student can be
+ * quoted on (signals, with its shortest verified phrase), then the one gap.
+ */
 const CODE_NOTE = [
   TEMPO_ICP_RUBRIC.note.opening,
-  ...TEMPO_ICP_RUBRIC.rows.slice(0, 4).map((row) => row.coaching.met),
+  `${TEMPO_ICP_RUBRIC.rows[3]!.coaching.met} You wrote "books by phone".`,
   TEMPO_ICP_RUBRIC.rows[4]!.coaching.partial,
 ].join(" ") + `\n\n${TEMPO_ICP_RUBRIC.note.closing}`;
 

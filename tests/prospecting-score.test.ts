@@ -1,0 +1,689 @@
+/**
+ * prospecting-score.test.ts
+ * Prospecting scoring, part 2, against a fake database and a mocked OpenAI client (no
+ * network, no live database):
+ * - the target selection (app/api/student/crm-leads/[leadId]/select): the first try's
+ *   outcome and mark saved in stage_data.targetSelection, every try counted in
+ *   lead_selection_attempts, later tries never changing the first outcome, and the
+ *   responses unchanged (no mark);
+ * - Tempo's opening-message rubric (lib/server/scoring/rubrics/tempo-opening-message.ts):
+ *   well formed, the 120-word code check, and the account's keyed trigger reaching only
+ *   its own check's needed fact (the judge), never the note writer;
+ * - the weighted Prospecting score (combineMarks, buildProspectingScore), a missing part
+ *   included;
+ * - complete-stage: Tempo Prospecting graded and scored on the server (a still-pending ICP
+ *   graded once more first), the browser's score ignored there and honoured elsewhere,
+ *   and a response that carries no marks or breakdown.
+ */
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { POST as selectLead } from "@/app/api/student/crm-leads/[leadId]/select/route";
+import { POST as completeStage } from "@/app/api/student/complete-stage/route";
+import { DEFAULT_CLASS_ID, TEMPO_SIMULATION_ID } from "@/lib/constants";
+import { combineMarks, planNote, recordFirstOutcome } from "@/lib/server/scoring/marks";
+import { buildCodeNote, findNoteProblems, NOTE_MAX_WORDS } from "@/lib/server/scoring/note";
+import { aiChecksOf, cleanSubmission, validateRubric, type RowOutcome } from "@/lib/server/scoring/rubric";
+import { TEMPO_ICP_RUBRIC } from "@/lib/server/scoring/rubrics/tempo-icp";
+import {
+  buildTempoOpeningRubric,
+  buildTempoOpeningSubmission,
+  OPENING_MESSAGE_MAX_WORDS,
+} from "@/lib/server/scoring/rubrics/tempo-opening-message";
+import { TEMPO_PROSPECTING_SCORING } from "@/lib/server/scoring/rubrics/tempo-prospecting";
+import { buildProspectingScore, pickDirectoryRow, pickSelectedLead } from "@/lib/server/tempo-prospecting-grading";
+
+// ── Fakes ───
+
+type Query = {
+  table: string;
+  op: "select" | "update" | "upsert";
+  columns?: string;
+  values?: Record<string, unknown>;
+  eqs: Array<[string, unknown]>;
+};
+
+type ChatRequest = { messages: Array<{ role: string; content: string }>; response_format?: unknown };
+type CreateCall = (request: ChatRequest, options?: Record<string, unknown>) => Promise<unknown>;
+
+/** What the fake model answers, by call: the ICP or opening judge, the ICP or opening note (an Error fails the call). */
+type Answers = { icpJudge: string | Error; openingJudge: string | Error; icpNote: string | Error; openingNote: string | Error };
+
+const state = vi.hoisted(() => ({
+  queries: [] as Query[],
+  attempt: {} as Record<string, unknown>,
+  /** The crm_leads row the select route loads. */
+  lead: {} as Record<string, unknown>,
+  /** The attempt's crm_leads rows (for the selected account's facts). */
+  leads: [] as Array<Record<string, unknown>>,
+  directory: [] as Array<Record<string, unknown>>,
+  savedScore: 0,
+  answers: {} as Answers,
+  create: vi.fn(),
+}));
+
+vi.mock("openai", () => ({
+  default: class {
+    chat = { completions: { create: state.create } };
+  },
+}));
+
+vi.mock("@/lib/api-auth", () => ({
+  requireStudentApi: vi.fn(async () => ({ ok: true, session: { studentId: "student-1" } })),
+}));
+
+vi.mock("@/lib/tempo-lead-conversion", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tempo-lead-conversion")>()),
+  syncLeadToAccountAndContact: vi.fn(async () => undefined),
+  convertLead: vi.fn(async () => ({ success: true })),
+}));
+
+vi.mock("@/lib/tempo-badges", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tempo-badges")>()),
+  detectTempoBadges: vi.fn(async () => []),
+}));
+
+vi.mock("@/lib/tempo-badge-inputs", () => ({
+  buildTempoBadgeInputs: vi.fn(async () => ({ crmFields: null, discoveryPrepPayload: null })),
+}));
+
+/** The fake database's answer to one query (updates to attempts are applied to the row). */
+function respond(query: Query): { data: unknown; error: null } {
+  if (query.table === "attempts" && query.op === "update") {
+    state.attempt = { ...state.attempt, ...query.values };
+    return { data: null, error: null };
+  }
+  if (query.table === "attempts") {
+    return { data: state.attempt, error: null };
+  }
+  if (query.table === "crm_leads" && query.op === "select") {
+    if (query.columns === "id") {
+      return { data: { id: "lead-1" }, error: null };
+    }
+    return { data: query.columns?.startsWith("id, attempt_id") ? state.lead : state.leads, error: null };
+  }
+  if (query.table === "crm_prospect_directory") {
+    return {
+      data: query.columns === "company_name" ? state.directory.map((row) => ({ company_name: row.company_name })) : state.directory,
+      error: null,
+    };
+  }
+  if (query.table === "stage_scores" && query.op === "upsert") {
+    state.savedScore = Number(query.values?.score);
+    return { data: null, error: null };
+  }
+  if (query.table === "stage_scores") {
+    return { data: [{ score: state.savedScore }], error: null };
+  }
+  return { data: null, error: null };
+}
+
+vi.mock("@/lib/supabase/server", () => ({
+  createServiceClient: () => ({
+    from(table: string) {
+      const query: Query = { table, op: "select", eqs: [] };
+      state.queries.push(query);
+      const builder = {
+        select(columns: string) {
+          query.columns = columns;
+          return builder;
+        },
+        update(values: Record<string, unknown>) {
+          query.op = "update";
+          query.values = values;
+          return builder;
+        },
+        upsert(values: Record<string, unknown>) {
+          query.op = "upsert";
+          query.values = values;
+          return builder;
+        },
+        eq(column: string, value: unknown) {
+          query.eqs.push([column, value]);
+          return builder;
+        },
+        maybeSingle: () => Promise.resolve(respond(query)),
+        single: () => Promise.resolve(respond(query)),
+        then(resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) {
+          return Promise.resolve(respond(query)).then(resolve, reject);
+        },
+      };
+      return builder;
+    },
+  }),
+}));
+
+// ── Fixtures ───
+
+const KEYED_TRIGGER = "Opened an eighth clinic last month and the phones are swamped.";
+const DECOY_TRIGGER = "Signed a three-year scheduling contract in the spring.";
+const OTHER_HIDDEN = ["target", "1", "strong", "Dana Reyes", "Eight sites, phone booking, a fresh opening."];
+
+const DIRECTORY = [
+  {
+    company_name: "Summit Peak Physical Therapy",
+    keyed_trigger: DECOY_TRIGGER,
+    class: "decoy",
+    subtype: "locked_vendor",
+    fit_rank: 9,
+    trigger_quality: "weak",
+    best_contact: "Lee Park",
+    why: "Locked into a vendor.",
+  },
+  {
+    company_name: "Summit Dental Group",
+    keyed_trigger: KEYED_TRIGGER,
+    class: "target",
+    subtype: null,
+    fit_rank: 1,
+    trigger_quality: "strong",
+    best_contact: "Dana Reyes",
+    why: "Eight sites, phone booking, a fresh opening.",
+  },
+];
+
+const MESSAGE =
+  "Hi Dana, congratulations on opening your eighth clinic last month. Growing that fast usually means the phones at the front desk never stop ringing. Teams in that spot often lose bookings when calls go unanswered. Tempo lets patients book online at any hour. Would you be open to a short call next week?";
+
+const OPENING_VERDICTS = JSON.stringify({
+  checks: [
+    { id: "trigger_named", level: "yes", quote: "opening your eighth clinic last month" },
+    { id: "trigger_reason_now", level: "yes", quote: "congratulations on opening your eighth clinic" },
+    { id: "problem_first", level: "partly", quote: "the phones at the front desk never stop ringing" },
+    { id: "problem_named", level: "yes", quote: "lose bookings when calls go unanswered" },
+    { id: "one_capability", level: "yes", quote: "Tempo lets patients book online at any hour" },
+    { id: "single_request", level: "yes", quote: "Would you be open to a short call next week?" },
+    { id: "low_commitment", level: "no", quote: "" },
+  ],
+});
+// trigger 30 + buyer problem 30 × 0.75 + no feature dump 20 + soft ask 20 × 0.5 = 82.5 → mark 8.3.
+const OPENING_MARK = 8.3;
+
+const words = (count: number): string => Array.from({ length: count }, (_, i) => `word${i}`).join(" ");
+const GOOD_OPENING_NOTE = `You wrote "opening your eighth clinic last month", which gives them a reason to read on today. ${words(60)} What would make your ask even easier to say yes to?`;
+
+const ICP_FIELDS = {
+  icpTargetVerticals: "Multi-location dental and veterinary groups",
+  icpDecisionMakerRole: "Director of Operations who owns scheduling",
+  icpSizeMinLocations: "3",
+  icpSizeMaxLocations: "10",
+  icpOperationalSignals: "Still books by phone; recently opened a new location",
+  icpDisqualifier1: "Locked into a scheduling vendor contract",
+  icpDisqualifier2: "Corporate vendor mandate",
+  icpDisqualifier3: "",
+};
+const ICP_VERDICTS = JSON.stringify({
+  checks: [
+    { id: "industry_vertical", level: "yes", quote: "dental and veterinary" },
+    { id: "industry_multi_location", level: "yes", quote: "Multi-location" },
+    { id: "industry_specific", level: "partly", quote: "dental and veterinary groups" },
+    { id: "decision_maker_operations", level: "yes", quote: "Director of Operations" },
+    { id: "decision_maker_not_wrong_contact", level: "yes", quote: "Director of Operations who owns scheduling" },
+    { id: "signals_manual_scheduling", level: "yes", quote: "Still books by phone" },
+    { id: "signals_current_strain", level: "yes", quote: "recently opened a new location" },
+    { id: "signals_verifiable", level: "partly", quote: "books by phone" },
+    { id: "disqualifier_first", level: "yes", quote: "Locked into a scheduling vendor contract" },
+    { id: "disqualifier_second", level: "yes", quote: "spending freeze" },
+  ],
+});
+const GOOD_ICP_NOTE = `You wrote "Director of Operations who owns scheduling", which is exactly who to call. ${words(70)} What would make you walk away?`;
+
+const GRADED_ICP = {
+  rubricId: "tempo-icp",
+  rubricVersion: "tempo-icp-v2",
+  status: "graded",
+  mark: 8,
+  total: 80,
+  rows: [],
+  flags: [],
+  note: "Saved ICP note.",
+  gradedAt: "2026-12-06T00:00:00.000Z",
+  feedbackSeen: true,
+};
+const PENDING_ICP = {
+  ...GRADED_ICP,
+  status: "pending",
+  mark: null,
+  total: null,
+  flags: ["judge-failed"],
+  note: TEMPO_ICP_RUBRIC.note.pending,
+};
+const TARGET_SELECTION = { firstOutcome: "wrongContact", mark: 8, attempts: 2, recordedAt: "2026-12-06T00:00:00.000Z" };
+
+const TEMPO = { class_id: DEFAULT_CLASS_ID, simulation_id: TEMPO_SIMULATION_ID, simulations: { title: "Tempo" } };
+const LEGACY = { class_id: "another-class", simulation_id: "legacy-sim", simulations: { title: "Legacy Sales Call" } };
+
+/** The fake model: answers each call from state.answers by what it is (judge or note, ICP or opening message). */
+function answerCall(request: ChatRequest): Promise<unknown> {
+  const system = request.messages[0]?.content ?? "";
+  const isIcp = system.includes("Ideal Customer Profile");
+  const answer = request.response_format
+    ? isIcp
+      ? state.answers.icpJudge
+      : state.answers.openingJudge
+    : isIcp
+      ? state.answers.icpNote
+      : state.answers.openingNote;
+  return answer instanceof Error ? Promise.reject(answer) : Promise.resolve({ choices: [{ message: { content: answer } }] });
+}
+
+/** The create() calls of one kind. */
+const callsOf = (kind: "icpJudge" | "openingJudge" | "icpNote" | "openingNote"): ChatRequest[] =>
+  (state.create.mock.calls as Array<[ChatRequest]>)
+    .map(([request]) => request)
+    .filter((request) => {
+      const isIcp = (request.messages[0]?.content ?? "").includes("Ideal Customer Profile");
+      const isJudge = Boolean(request.response_format);
+      return kind === (isJudge ? (isIcp ? "icpJudge" : "openingJudge") : isIcp ? "icpNote" : "openingNote");
+    });
+
+const textOf = (request: ChatRequest | undefined): string => (request?.messages ?? []).map((message) => message.content).join("\n");
+
+const postComplete = (body: Record<string, unknown>): Promise<Response> =>
+  completeStage(
+    new Request("http://localhost/api/student/complete-stage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  );
+
+const prospectingBody = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+  attemptId: "attempt-1",
+  stage: "prospecting",
+  transcript: JSON.stringify({ openingMessage: MESSAGE }),
+  ...extra,
+});
+
+const upsertedRow = (): Record<string, unknown> | undefined =>
+  state.queries.find((query) => query.table === "stage_scores" && query.op === "upsert")?.values;
+
+const savedStageData = (): Record<string, unknown> => (state.attempt.stage_data ?? {}) as Record<string, unknown>;
+
+beforeEach(() => {
+  state.queries = [];
+  state.savedScore = 0;
+  state.directory = DIRECTORY;
+  state.leads = [
+    { company_name: "Falcon Market", status: "shortlisted", updated_at: "2026-12-05T00:00:00.000Z" },
+    { company_name: "Summit Dental Group", status: "selected", updated_at: "2026-12-06T00:00:00.000Z" },
+  ];
+  state.answers = { icpJudge: ICP_VERDICTS, openingJudge: OPENING_VERDICTS, icpNote: GOOD_ICP_NOTE, openingNote: GOOD_OPENING_NOTE };
+  state.create.mockReset();
+  state.create.mockImplementation(answerCall as CreateCall);
+  process.env.OPENAI_API_KEY = "test-key";
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+});
+
+// ── Target selection ───
+
+describe("target selection: the first try's outcome and mark", () => {
+  const select = (): Promise<Response> =>
+    selectLead(new Request("http://localhost/api/student/crm-leads/lead-1/select", { method: "POST" }), { params: { leadId: "lead-1" } });
+
+  const selectionWrite = (): Record<string, unknown> | undefined =>
+    state.queries.find((query) => query.table === "attempts" && query.op === "update")?.values;
+
+  beforeEach(() => {
+    state.attempt = { id: "attempt-1", stage_data: { currentStepId: "select_lead", otherKey: "kept" }, lead_selection_attempts: 0 };
+  });
+
+  it.each([
+    ["correct", "Summit Dental Group", "Dana Reyes", 10, { success: true }],
+    [
+      "wrongContact",
+      "Summit Dental Group",
+      "Pat Morgan",
+      8,
+      {
+        success: false,
+        managerNote: "I have a strong contact for us at Summit Dental Group: Dana Reyes. Update the lead with Dana as the contact and try again.",
+      },
+    ],
+    [
+      "wrongCompany",
+      "Falcon Market",
+      "Dana Reyes",
+      5,
+      {
+        success: false,
+        managerNote: "Let’s focus this opportunity on Summit Dental Group. That’s the account I want us to pursue. Update the company on your lead and try again.",
+      },
+    ],
+  ])("a first try that is %s saves its mark, counts the try, and answers exactly as before", async (outcome, company, contact, mark, response) => {
+    state.lead = { id: "lead-1", attempt_id: "attempt-1", status: "new", company_name: company, contact_name: contact };
+    const res = await select();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(response);
+    const write = selectionWrite();
+    expect(write?.lead_selection_attempts).toBe(1);
+    expect(write?.stage_data).toEqual({
+      currentStepId: "select_lead",
+      otherKey: "kept",
+      targetSelection: { firstOutcome: outcome, mark, attempts: 1, recordedAt: expect.any(String) },
+    });
+    expect(TEMPO_PROSPECTING_SCORING.targetSelectionMarks).toMatchObject({ [outcome]: mark });
+  });
+
+  it("later tries never change the first outcome or its mark; every try is counted", async () => {
+    state.attempt = {
+      id: "attempt-1",
+      stage_data: { targetSelection: { firstOutcome: "wrongCompany", mark: 5, attempts: 1, recordedAt: "2026-12-06T00:00:00.000Z" } },
+      lead_selection_attempts: 1,
+    };
+    state.lead = { id: "lead-1", attempt_id: "attempt-1", status: "new", company_name: "Summit Dental Group", contact_name: "Pat Morgan" };
+    await select();
+    state.queries = [];
+    state.lead = { ...state.lead, contact_name: "Dana Reyes" };
+    expect(await (await select()).json()).toEqual({ success: true });
+
+    expect(state.attempt.lead_selection_attempts).toBe(3);
+    expect(savedStageData().targetSelection).toEqual({
+      firstOutcome: "wrongCompany",
+      mark: 5,
+      attempts: 3,
+      recordedAt: "2026-12-06T00:00:00.000Z",
+    });
+  });
+
+  it("a converted lead is refused as before and is not counted as a try", async () => {
+    state.lead = { id: "lead-1", attempt_id: "attempt-1", status: "converted", company_name: "Summit Dental Group", contact_name: "Dana Reyes" };
+    const res = await select();
+    expect(res.status).toBe(400);
+    expect(selectionWrite()).toBeUndefined();
+  });
+
+  it("an unreadable saved record is replaced by this try", () => {
+    const marks = TEMPO_PROSPECTING_SCORING.targetSelectionMarks;
+    const now = new Date("2026-12-07T00:00:00.000Z");
+    expect(recordFirstOutcome({ firstOutcome: "maybe", mark: 3 }, "correct", marks, 4, now)).toEqual({
+      firstOutcome: "correct",
+      mark: 10,
+      attempts: 4,
+      recordedAt: "2026-12-07T00:00:00.000Z",
+    });
+  });
+});
+
+// ── The opening-message rubric ───
+
+describe("Tempo's opening-message rubric", () => {
+  const facts = { keyedTrigger: KEYED_TRIGGER, otherHiddenValues: OTHER_HIDDEN };
+  const rubric = buildTempoOpeningRubric(facts);
+
+  it("is well formed: tempo-opening-v1, weights 30 / 30 / 20 / 20, one code check", () => {
+    expect(validateRubric(rubric)).toEqual([]);
+    expect(validateRubric(buildTempoOpeningRubric({ keyedTrigger: null, otherHiddenValues: [] }))).toEqual([]);
+    expect(rubric).toMatchObject({ id: "tempo-opening-message", version: "tempo-opening-v1" });
+    expect(rubric.rows.map((row) => [row.id, row.topic, row.weight])).toEqual([
+      ["trigger", "Anchored on the trigger event", 30],
+      ["buyer_problem", "Leads with the buyer's problem", 30],
+      ["no_feature_dump", "No feature dump", 20],
+      ["soft_ask", "One clear, soft ask", 20],
+    ]);
+    expect(rubric.rows.map((row) => row.checks.map((check) => `${check.id}:${check.kind}`))).toEqual([
+      ["trigger_named:ai", "trigger_reason_now:ai"],
+      ["problem_first:ai", "problem_named:ai"],
+      ["one_capability:ai", "length:code"],
+      ["single_request:ai", "low_commitment:ai"],
+    ]);
+  });
+
+  it("the length check: 120 words or fewer earns it, 121 does not", () => {
+    const lengthCheck = rubric.rows[2]?.checks[1];
+    if (lengthCheck?.kind !== "code") {
+      throw new Error("length must be a code check");
+    }
+    const credit = (count: number): number => lengthCheck.evaluate(cleanSubmission(buildTempoOpeningSubmission(words(count))));
+    expect(OPENING_MESSAGE_MAX_WORDS).toBe(120);
+    expect(credit(20)).toBe(1);
+    expect(credit(120)).toBe(1);
+    expect(credit(121)).toBe(0);
+    expect(lengthCheck.evaluate(cleanSubmission(buildTempoOpeningSubmission(`  ${words(60)}\n\n${words(60)}  `)))).toBe(1);
+  });
+
+  it("the keyed trigger reaches only its own check's needed fact; the hidden values are only forbidden terms", () => {
+    const withNeeds = aiChecksOf(rubric).filter((check) => check.needs);
+    expect(withNeeds.map((check) => check.id)).toEqual(["trigger_named"]);
+    expect(withNeeds[0]?.needs).toContain(KEYED_TRIGGER);
+    const elsewhere = JSON.stringify({
+      ...rubric,
+      forbiddenTerms: [],
+      rows: rubric.rows.map((row) => ({ ...row, checks: row.checks.map((check) => (check.kind === "ai" ? { ...check, needs: undefined } : check.id)) })),
+    });
+    expect(elsewhere).not.toContain(KEYED_TRIGGER);
+    for (const value of ["Eight sites, phone booking", "Dana Reyes", "strong"]) {
+      expect(JSON.stringify({ ...rubric, forbiddenTerms: [] })).not.toContain(value);
+    }
+    expect(rubric.forbiddenTerms).toEqual([KEYED_TRIGGER, ...OTHER_HIDDEN]);
+    // Without facts, no check has a needed fact and nothing is forbidden.
+    const bare = buildTempoOpeningRubric({ keyedTrigger: null, otherHiddenValues: [] });
+    expect(aiChecksOf(bare).some((check) => check.needs)).toBe(false);
+    expect(bare.forbiddenTerms).toEqual([]);
+  });
+
+  it("coaching sentences and the pending note are safe: no digits, no check text, no hidden value", () => {
+    const rules = {
+      submission: { fields: [] },
+      forbiddenTerms: rubric.forbiddenTerms,
+      protectedTexts: aiChecksOf(rubric).flatMap((check) => [check.statement, ...(check.needs ? [check.needs] : [])]),
+    };
+    for (const row of rubric.rows) {
+      for (const sentence of Object.values(row.coaching)) {
+        expect(findNoteProblems(sentence, rules), sentence).toEqual([]);
+        expect(sentence, sentence).not.toMatch(/\d/);
+      }
+    }
+    expect(findNoteProblems(rubric.note.pending, rules)).toEqual([]);
+    // Every combination of outcomes gives a code-built note within 140 words that passes the checks.
+    const submission = cleanSubmission(buildTempoOpeningSubmission(MESSAGE));
+    const outcomes: RowOutcome[] = ["met", "partial", "missing"];
+    let combinations: RowOutcome[][] = [[]];
+    for (let i = 0; i < rubric.rows.length; i++) {
+      combinations = combinations.flatMap((prefix) => outcomes.map((outcome) => [...prefix, outcome]));
+    }
+    for (const combination of combinations) {
+      const plan = planNote(rubric, {
+        rows: rubric.rows.map((row, i) => ({ id: row.id, credit: 0, outcome: combination[i]!, checks: [] })),
+        quotesByRow: Object.fromEntries(rubric.rows.map((row) => [row.id, ["opening your eighth clinic last month"]])),
+      });
+      const note = buildCodeNote(rubric.note, plan, rubric.forbiddenTerms);
+      expect(note.split(/\s+/).length, combination.join(",")).toBeLessThanOrEqual(NOTE_MAX_WORDS);
+      expect(findNoteProblems(note, { ...rules, submission }), combination.join(",")).toEqual([]);
+    }
+  });
+
+  it("finds the selected account's row: the selected or converted lead, then the closest company name", () => {
+    expect(pickSelectedLead(state.leads)?.company_name).toBe("Summit Dental Group");
+    expect(pickSelectedLead([{ company_name: "A", status: "shortlisted" }])).toBeNull();
+    expect(pickDirectoryRow("Summit Dental Grp", DIRECTORY)?.keyed_trigger).toBe(KEYED_TRIGGER);
+    expect(pickDirectoryRow("Falcon Market", DIRECTORY)).toBeNull();
+  });
+});
+
+// ── The weighted score ───
+
+describe("the Prospecting score: weighted marks × 10, rounded", () => {
+  const weights = TEMPO_PROSPECTING_SCORING.weights;
+
+  it("weights 3 / 2 / 1 over marks out of 10", () => {
+    expect(weights).toEqual({ icp: 3, openingMessage: 2, targetSelection: 1 });
+    // (3 × 8 + 2 × 7.5 + 1 × 10) / 6 = 8.1667 → 81.67 → 82.
+    expect(combineMarks({ icp: 8, openingMessage: 7.5, targetSelection: 10 }, weights)).toEqual({ score: 82, missing: [] });
+    // (3 × 6.4 + 2 × 5.5 + 1 × 8) / 6 = 6.3667 → 64.
+    expect(combineMarks({ icp: 6.4, openingMessage: 5.5, targetSelection: 8 }, weights)).toEqual({ score: 64, missing: [] });
+    expect(combineMarks({ icp: 10, openingMessage: 10, targetSelection: 10 }, weights)).toEqual({ score: 100, missing: [] });
+    expect(combineMarks({ icp: 0, openingMessage: 0, targetSelection: 5 }, weights)).toEqual({ score: 8, missing: [] });
+  });
+
+  it("a part with no mark is left out, the other weights re-scaled, and it is recorded as missing", () => {
+    // (3 × 8 + 1 × 10) / 4 = 8.5 → 85.
+    expect(combineMarks({ icp: 8, openingMessage: null, targetSelection: 10 }, weights)).toEqual({ score: 85, missing: ["openingMessage"] });
+    expect(combineMarks({ icp: null, openingMessage: null, targetSelection: 5 }, weights)).toEqual({
+      score: 50,
+      missing: ["icp", "openingMessage"],
+    });
+    expect(combineMarks({ icp: null, openingMessage: null, targetSelection: null }, weights)).toEqual({
+      score: null,
+      missing: ["icp", "openingMessage", "targetSelection"],
+    });
+  });
+
+  it("reads only graded engine records and the first-try mark", () => {
+    const now = new Date("2026-12-07T00:00:00.000Z");
+    expect(
+      buildProspectingScore({ icp: GRADED_ICP, openingMessageReview: { status: "graded", mark: 7.5 }, targetSelection: TARGET_SELECTION }, now)
+    ).toEqual({
+      score: 78, // (24 + 15 + 8) / 6 = 7.83 → 78.
+      parts: { icp: 8, openingMessage: 7.5, targetSelection: 8 },
+      weights: { icp: 3, openingMessage: 2, targetSelection: 1 },
+      missing: [],
+      computedAt: "2026-12-07T00:00:00.000Z",
+    });
+    // Pending, an ICP saved before tempo-icp-v2 (a score, no mark), and no selection record count as missing.
+    const old = { rubricVersion: "tempo-icp-v1", status: "graded", note: "Old.", score: 64 };
+    expect(buildProspectingScore({ icp: old, openingMessageReview: PENDING_ICP, targetSelection: undefined }, now)).toMatchObject({
+      score: null,
+      parts: { icp: null, openingMessage: null, targetSelection: null },
+      missing: ["icp", "openingMessage", "targetSelection"],
+    });
+  });
+});
+
+// ── complete-stage ───
+
+describe("complete-stage: Tempo Prospecting is graded and scored on the server", () => {
+  beforeEach(() => {
+    state.attempt = {
+      id: "attempt-1",
+      student_id: "student-1",
+      ...TEMPO,
+      stage_data: { icp: GRADED_ICP, targetSelection: TARGET_SELECTION, openingMessage: "My saved draft.", currentStepId: "agent" },
+    };
+  });
+
+  it("grades the opening message, saves the score and breakdown, ignores the browser's score, and replies with no marks", async () => {
+    const res = await postComplete(prospectingBody({ score: 95, feedback: "Great job!" }));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toEqual({ nextStage: "discovery", totalScore: 81, badgesPending: true });
+    expect(JSON.stringify(body)).not.toMatch(/mark|parts|weights|missing|prospectingScore|openingMessageReview|targetSelection|8\.3/);
+
+    // (3 × 8 + 2 × 8.3 + 1 × 8) / 6 = 8.1 → 81; the browser's 95 and feedback are ignored.
+    expect(upsertedRow()).toMatchObject({ stage: "prospecting", score: 81, feedback: TEMPO_PROSPECTING_SCORING.feedback });
+    const saved = savedStageData();
+    expect(saved.prospectingScore).toEqual({
+      score: 81,
+      parts: { icp: 8, openingMessage: OPENING_MARK, targetSelection: 8 },
+      weights: { icp: 3, openingMessage: 2, targetSelection: 1 },
+      missing: [],
+      computedAt: expect.any(String),
+    });
+    expect(saved.openingMessageReview).toMatchObject({
+      rubricId: "tempo-opening-message",
+      rubricVersion: "tempo-opening-v1",
+      status: "graded",
+      mark: OPENING_MARK,
+      total: 82.5,
+      note: GOOD_OPENING_NOTE,
+      flags: [],
+    });
+    expect(Object.keys(saved.openingMessageReview as object).sort()).toEqual(
+      ["flags", "gradedAt", "mark", "note", "rows", "rubricId", "rubricVersion", "status", "total"].sort()
+    );
+    // The draft, the ICP and the selection are kept as they were; the ICP is not re-graded.
+    expect(saved).toMatchObject({ openingMessage: "My saved draft.", icp: GRADED_ICP, targetSelection: TARGET_SELECTION, currentStepId: "agent" });
+    expect(callsOf("icpJudge")).toHaveLength(0);
+  });
+
+  it("the keyed trigger reaches the judge's trigger check only, and never the note writer", async () => {
+    await postComplete(prospectingBody());
+    const judge = textOf(callsOf("openingJudge")[0]);
+    expect(judge.split(KEYED_TRIGGER).length - 1).toBe(1);
+    expect(judge).toContain(MESSAGE);
+    expect(judge).not.toContain(DECOY_TRIGGER);
+    expect(judge).not.toContain("Eight sites, phone booking");
+    const note = textOf(callsOf("openingNote")[0]);
+    expect(note).toContain(MESSAGE);
+    for (const hidden of [KEYED_TRIGGER, "eighth clinic last month and the phones", "Eight sites, phone booking", "Dana Reyes", DECOY_TRIGGER]) {
+      expect(note).not.toContain(hidden);
+    }
+    expect(note).not.toMatch(/\b(?:strong|target)\b/i);
+    for (const check of aiChecksOf(buildTempoOpeningRubric({ keyedTrigger: KEYED_TRIGGER, otherHiddenValues: [] }))) {
+      expect(note).not.toContain(check.statement);
+    }
+  });
+
+  it.each([
+    ["the keyed trigger", `${GOOD_OPENING_NOTE} ${KEYED_TRIGGER}`],
+    ["the best contact", `${GOOD_OPENING_NOTE} Ask for Dana Reyes.`],
+    ["the trigger quality", `${GOOD_OPENING_NOTE} It is a strong start.`],
+  ])("a note naming %s is replaced by the code-built note", async (_label, badNote) => {
+    state.answers.openingNote = badNote;
+    await postComplete(prospectingBody());
+    const review = savedStageData().openingMessageReview as { note: string; flags: string[] };
+    // The keyed trigger is also the trigger check's needed fact, so it is check text too.
+    expect(review.flags).toHaveLength(1);
+    expect(review.flags[0]).toMatch(/^note-code-built:forbidden term(,check text)?$/);
+    expect(review.note).not.toBe(badNote);
+    expect(review.note.startsWith(buildTempoOpeningRubric({ keyedTrigger: null, otherHiddenValues: [] }).note.opening)).toBe(true);
+    expect(findNoteProblems(review.note, { submission: buildTempoOpeningSubmission(MESSAGE), forbiddenTerms: [KEYED_TRIGGER, ...OTHER_HIDDEN], protectedTexts: [] })).toEqual([]);
+  });
+
+  it("a still-pending ICP is graded once more first (feedbackSeen kept) and counts in the score", async () => {
+    state.attempt = { ...state.attempt, stage_data: { ...ICP_FIELDS, icp: PENDING_ICP, targetSelection: TARGET_SELECTION } };
+    await postComplete(prospectingBody());
+    expect(callsOf("icpJudge")).toHaveLength(1);
+    const saved = savedStageData();
+    expect(saved.icp).toMatchObject({ rubricVersion: "tempo-icp-v2", status: "graded", mark: 8, note: GOOD_ICP_NOTE, feedbackSeen: true });
+    expect(saved.prospectingScore).toMatchObject({ score: 81, parts: { icp: 8, openingMessage: OPENING_MARK, targetSelection: 8 }, missing: [] });
+    // The stored transcript carries the re-graded ICP's note.
+    expect(JSON.parse(String(upsertedRow()?.transcript)).icp).toEqual({ rubricVersion: "tempo-icp-v2", status: "graded", note: GOOD_ICP_NOTE });
+  });
+
+  it("a part still pending after its retry is left out, the others re-weighted, and it is recorded as missing", async () => {
+    state.answers.openingJudge = new Error("timeout");
+    await postComplete(prospectingBody());
+    expect(callsOf("openingJudge")).toHaveLength(2);
+    const saved = savedStageData();
+    expect(saved.openingMessageReview).toMatchObject({ status: "pending", mark: null, flags: ["judge-failed"] });
+    // (3 × 8 + 1 × 8) / 4 = 8 → 80.
+    expect(saved.prospectingScore).toMatchObject({ score: 80, parts: { icp: 8, openingMessage: null, targetSelection: 8 }, missing: ["openingMessage"] });
+    expect(upsertedRow()?.score).toBe(80);
+  });
+
+  it("works with no score or feedback from the browser (the page no longer sends them)", async () => {
+    const res = await postComplete(prospectingBody());
+    expect(res.status).toBe(200);
+    expect(upsertedRow()).toMatchObject({ score: 81, feedback: TEMPO_PROSPECTING_SCORING.feedback });
+  });
+});
+
+describe("complete-stage: every other stage keeps the browser's score", () => {
+  it("Tempo Presentation: the browser's score and feedback are saved as before, nothing is graded", async () => {
+    state.attempt = { id: "attempt-1", student_id: "student-1", ...TEMPO, stage_data: { icp: GRADED_ICP } };
+    const res = await postComplete({ attemptId: "attempt-1", stage: "presentation", score: 42, feedback: "Browser feedback.", transcript: "{}" });
+    expect(await res.json()).toEqual({ nextStage: "objections", totalScore: 42, badgesPending: true });
+    expect(upsertedRow()).toMatchObject({ score: 42, feedback: "Browser feedback." });
+    expect(state.create).not.toHaveBeenCalled();
+    expect(savedStageData()).toEqual({ icp: GRADED_ICP });
+  });
+
+  it("legacy Prospecting: the browser's score is saved as before, nothing is graded", async () => {
+    state.attempt = { id: "attempt-1", student_id: "student-1", ...LEGACY, stage_data: {} };
+    const res = await postComplete(prospectingBody({ score: 42, feedback: "Browser feedback." }));
+    expect(await res.json()).toEqual({ nextStage: "discovery", totalScore: 42 });
+    expect(upsertedRow()).toMatchObject({ score: 42, feedback: "Browser feedback." });
+    expect(state.create).not.toHaveBeenCalled();
+    expect(savedStageData()).toEqual({});
+  });
+
+  it("a missing score is still refused outside Tempo Prospecting", async () => {
+    state.attempt = { id: "attempt-1", student_id: "student-1", ...LEGACY, stage_data: {} };
+    for (const body of [prospectingBody(), { attemptId: "attempt-1", stage: "presentation", transcript: "{}" }]) {
+      const res = await postComplete(body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "Missing required fields." });
+    }
+    expect(upsertedRow()).toBeUndefined();
+  });
+});

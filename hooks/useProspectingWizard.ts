@@ -547,13 +547,8 @@ export function useProspectingWizard({
         agentDesign: state.agentDesign,
       });
 
-      await completeStage(
-        attemptId,
-        "prospecting",
-        0,
-        "Submitted. Scoring coming soon",
-        transcript
-      );
+      // No score or feedback: the server scores Tempo Prospecting itself.
+      await completeStage(attemptId, "prospecting", undefined, undefined, transcript);
     } finally {
       setIsSubmitting(false);
     }

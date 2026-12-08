@@ -3,7 +3,9 @@
  * POST /api/student/grade-badges and the badge branch of POST /api/student/complete-stage
  * (plus its copy of the ICP note into the prospecting transcript),
  * against a fake database client. Auth, OpenAI grading, and lead conversion are mocked;
- * nothing touches the network or the live database.
+ * nothing touches the network or the live database (Tempo Prospecting's submit-time
+ * grading runs with no API key, so it saves "pending"; tests/prospecting-score.test.ts
+ * covers it).
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -93,6 +95,20 @@ vi.mock("@/lib/tempo-lead-conversion", () => ({
   convertLead: vi.fn(async () => ({ success: true })),
 }));
 
+// Tempo Prospecting is graded at submit: with no API key no client is made, and this
+// stand-in refuses any call, so nothing here reaches a model.
+vi.mock("openai", () => ({
+  default: class {
+    chat = {
+      completions: {
+        create: async (): Promise<never> => {
+          throw new Error("no model calls in this test");
+        },
+      },
+    };
+  },
+}));
+
 vi.mock("@/lib/tempo-badges", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/tempo-badges")>()),
   detectTempoBadges: vi.fn(async () => ["pres_roi_quantified"]),
@@ -136,6 +152,7 @@ function findQuery(table: string, op: Query["op"], match?: (query: Query) => boo
 beforeEach(() => {
   state.queries = [];
   state.serviceClientCalls = 0;
+  delete process.env.OPENAI_API_KEY;
   vi.mocked(detectTempoBadges).mockReset();
   vi.mocked(detectTempoBadges).mockResolvedValue(["pres_roi_quantified"]);
 });

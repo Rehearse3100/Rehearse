@@ -7,7 +7,11 @@
  * gives its own credit. A row earns weight × the average credit of its checks, the total
  * is out of 100 and the mark is total / 10 to one decimal. Each row's outcome (met at an
  * average of 0.75 or more, partial at 0.25 or more, else missing) picks its coaching
- * sentence. Also the saved result record's shape. Used by lib/server/scoring/grade.ts.
+ * sentence, and planNote picks what the manager note covers: at most one strength and the
+ * two highest-weight rows that are not met, or two strengths when every row is met. Also
+ * the saved result record's shape, a stage score combined from several marks with their
+ * weights (combineMarks), and a first-try outcome record (recordFirstOutcome). Used by
+ * lib/server/scoring/grade.ts and lib/server/tempo-prospecting-grading.ts.
  */
 
 import type { CheckCredit, CheckLevel, Rubric, RowOutcome, Submission } from "@/lib/server/scoring/rubric";
@@ -67,8 +71,8 @@ export type ScoredSubmission = {
   mark: number;
   rows: RowResult[];
   flags: string[];
-  /** The yes and partly quotes that were found in the submission, once each, in rubric order. */
-  verifiedQuotes: string[];
+  /** Each row's yes and partly quotes that were found in the submission, once each, in check order. */
+  quotesByRow: Readonly<Record<string, readonly string[]>>;
 };
 
 // ── Quote check ───
@@ -119,9 +123,11 @@ export function scoreSubmission(
   verdicts: ReadonlyMap<string, JudgeVerdict>
 ): ScoredSubmission {
   const flags: string[] = [];
-  const verifiedQuotes: string[] = [];
+  const quotesByRow: Record<string, string[]> = {};
   let total = 0;
   const rows = rubric.rows.map((row): RowResult => {
+    const verifiedQuotes: string[] = [];
+    quotesByRow[row.id] = verifiedQuotes;
     const checks = row.checks.map((check): CheckResult => {
       if (check.kind === "code") {
         const credit = check.evaluate(submission);
@@ -147,17 +153,113 @@ export function scoreSubmission(
     return { id: row.id, credit: roundTo2(marks), outcome: outcomeFor(average), checks };
   });
   const roundedTotal = roundTo2(total);
-  return { total: roundedTotal, mark: Math.round(roundedTotal) / 10, rows, flags, verifiedQuotes };
+  return { total: roundedTotal, mark: Math.round(roundedTotal) / 10, rows, flags, quotesByRow };
 }
 
+// ── What the note covers ───
+
+/** The most rows that are not met a note covers (the highest-weight ones). */
+export const NOTE_MAX_GAPS = 2;
+/** The most strengths a note names while any row is not met. */
+export const NOTE_MAX_STRENGTHS_WITH_GAPS = 1;
+/** The strengths a note names when every row is met. */
+export const NOTE_STRENGTHS_WHEN_ALL_MET = 2;
+
+/** One strength the note names: the row's met coaching sentence and the student's verified words from that row. */
+export type NoteStrength = { coaching: string; quotes: readonly string[] };
+
+/** What a manager note covers; other rows are left out. */
+export type NotePlan = {
+  strengths: readonly NoteStrength[];
+  /** The coaching sentences (partial or missing) of the rows not met, highest weight first. */
+  gaps: readonly string[];
+};
+
 /**
- * Each row's coaching sentence for its outcome, met rows first, then partial, then
- * missing (rubric order within each), as the note step uses them.
+ * Picks what the note covers: at most one strength and the two highest-weight rows that
+ * are not met; when every row is met, two strengths and no gaps. A strength is a met row:
+ * rows with a verified quote first (so the note can quote the student), then the higher
+ * weight; ties keep rubric order. Gaps are ordered by weight, ties in rubric order.
  */
-export function pickCoaching(rubric: Rubric, rows: readonly RowResult[]): string[] {
-  const order: readonly RowOutcome[] = ["met", "partial", "missing"];
-  const outcomes = new Map(rows.map((row) => [row.id, row.outcome]));
-  return order.flatMap((outcome) =>
-    rubric.rows.filter((row) => outcomes.get(row.id) === outcome).map((row) => row.coaching[outcome])
-  );
+export function planNote(rubric: Rubric, scored: Pick<ScoredSubmission, "rows" | "quotesByRow">): NotePlan {
+  const outcomes = new Map(scored.rows.map((row) => [row.id, row.outcome]));
+  const entries = rubric.rows.flatMap((row, index) => {
+    const outcome = outcomes.get(row.id);
+    return outcome ? [{ row, index, outcome, quotes: scored.quotesByRow[row.id] ?? [] }] : [];
+  });
+  type Entry = (typeof entries)[number];
+  const byWeight = (a: Entry, b: Entry): number => b.row.weight - a.row.weight || a.index - b.index;
+  const met = entries
+    .filter((entry) => entry.outcome === "met")
+    .sort((a, b) => Number(b.quotes.length > 0) - Number(a.quotes.length > 0) || byWeight(a, b));
+  const unmet = entries.filter((entry) => entry.outcome !== "met").sort(byWeight);
+  const strengthCount = unmet.length === 0 ? NOTE_STRENGTHS_WHEN_ALL_MET : NOTE_MAX_STRENGTHS_WITH_GAPS;
+  return {
+    strengths: met.slice(0, strengthCount).map((entry) => ({ coaching: entry.row.coaching.met, quotes: entry.quotes })),
+    gaps: unmet.slice(0, NOTE_MAX_GAPS).map((entry) => entry.row.coaching[entry.outcome]),
+  };
+}
+
+// ── Stage score from several marks ───
+
+/** A score out of 100 from several marks, and the parts that had no mark. */
+export type CombinedScore<Part extends string> = { score: number | null; missing: Part[] };
+
+/**
+ * The weighted average of marks out of 10, times 10, rounded to a whole number. A part
+ * with no mark (null, e.g. still pending) is left out and the other weights are re-scaled;
+ * it is listed in missing. score is null when no part has a mark.
+ */
+export function combineMarks<Part extends string>(
+  marks: Readonly<Record<Part, number | null>>,
+  weights: Readonly<Record<Part, number>>
+): CombinedScore<Part> {
+  const parts = Object.keys(weights) as Part[];
+  const graded = parts.filter((part) => {
+    const mark = marks[part];
+    return typeof mark === "number" && Number.isFinite(mark);
+  });
+  const missing = parts.filter((part) => !graded.includes(part));
+  const weightSum = graded.reduce((sum, part) => sum + weights[part], 0);
+  if (weightSum <= 0) {
+    return { score: null, missing };
+  }
+  const weighted = graded.reduce((sum, part) => sum + weights[part] * (marks[part] as number), 0);
+  return { score: Math.round((weighted * 10) / weightSum), missing };
+}
+
+// ── First-try outcome ───
+
+/** A first-try outcome and its mark (never changed by later tries), with the number of tries so far. */
+export type FirstOutcomeRecord<Outcome extends string> = {
+  firstOutcome: Outcome;
+  mark: number;
+  attempts: number;
+  recordedAt: string;
+};
+
+/**
+ * The record after one more try. A valid saved record keeps its firstOutcome, mark and
+ * recordedAt and only takes the new count of tries; otherwise this try is the first and
+ * its mark comes from marks.
+ */
+export function recordFirstOutcome<Outcome extends string>(
+  saved: unknown,
+  outcome: Outcome,
+  marks: Readonly<Record<Outcome, number>>,
+  attempts: number,
+  now: Date
+): FirstOutcomeRecord<Outcome> {
+  const record = saved && typeof saved === "object" ? (saved as Record<string, unknown>) : null;
+  const firstOutcome = record?.firstOutcome;
+  if (
+    record &&
+    typeof firstOutcome === "string" &&
+    Object.prototype.hasOwnProperty.call(marks, firstOutcome) &&
+    typeof record.mark === "number" &&
+    typeof record.recordedAt === "string"
+  ) {
+    return { firstOutcome: firstOutcome as Outcome, mark: record.mark, attempts, recordedAt: record.recordedAt };
+  }
+  return { firstOutcome: outcome, mark: marks[outcome], attempts, recordedAt: now.toISOString() };
 }

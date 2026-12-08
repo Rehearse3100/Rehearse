@@ -4,6 +4,7 @@
  * Next on Select Target Lead saves the picked lead and then advances in the same
  * click, using the hook object from the render before the save. Advancing must
  * build on the latest state, or it writes back the old copy and erases the lead.
+ * Also: Submit sends no score or feedback (the server scores Tempo Prospecting).
  * React's hooks are replaced by a minimal synchronous stand-in so the hook can run
  * in node exactly as one component render would; fetch is mocked (no network).
  */
@@ -101,6 +102,27 @@ describe("Select Target Lead → Next", () => {
     };
     expect(canSubmitProspectingBrief(done)).toBe(true);
     expect(firstIncompleteProspectingStep(done)).toBeNull();
+  });
+});
+
+describe("Submit", () => {
+  it("sends no score or feedback: the server scores Tempo Prospecting itself", async () => {
+    const done: ProspectingWizardState = {
+      ...READY_TO_PICK,
+      currentStepId: "agent",
+      selectedLeadId: "lead-9",
+      openingMessage: Array.from({ length: 30 }, () => "word").join(" "),
+      agentDesign: "x".repeat(60),
+    };
+    const wizard = renderOnce(done);
+    expect(wizard.canSubmit).toBe(true);
+    await wizard.handleSubmit();
+
+    const submit = fetchMock.mock.calls.find(([url]) => String(url) === "/api/student/complete-stage");
+    const body = JSON.parse(String(submit?.[1]?.body ?? "{}")) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["attemptId", "stage", "transcript"]);
+    expect(body).toMatchObject({ attemptId: "attempt-1", stage: "prospecting" });
+    expect(JSON.parse(String(body.transcript))).toMatchObject({ openingMessage: done.openingMessage });
   });
 });
 

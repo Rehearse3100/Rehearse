@@ -7,14 +7,16 @@
  *    result is "pending" with the rubric's neutral note and no mark (never a 0).
  * 3. Code computes every number (marks.ts): credits, the quote check, row marks and
  *    outcomes, the total and the mark.
- * 4. The manager note (note.ts) from the submission, the verified quotes and the
- *    coaching sentences only; code checks it and falls back to the code-built note.
- * The engine knows nothing about any simulation. Callers: app/api/student/icp-check.
+ * 4. The manager note (note.ts) from the submission and what code picked for it (at most
+ *    one strength and the two highest-weight rows not met, or two strengths when every
+ *    row is met) only; code checks it and falls back to the code-built note.
+ * The engine knows nothing about any simulation. Callers: lib/server/tempo-prospecting-grading.ts
+ * (the ICP for app/api/student/icp-check, and the ICP and opening message for complete-stage).
  */
 
 import type OpenAI from "openai";
 import { runJudge } from "@/lib/server/scoring/judge";
-import { pickCoaching, scoreSubmission, type JudgeVerdict, type ScoreResult } from "@/lib/server/scoring/marks";
+import { planNote, scoreSubmission, type JudgeVerdict, type ScoreResult } from "@/lib/server/scoring/marks";
 import { buildCodeNote, findNoteProblems, writeNote } from "@/lib/server/scoring/note";
 import { aiChecksOf, cleanSubmission, validateRubric, type Rubric, type Submission } from "@/lib/server/scoring/rubric";
 
@@ -60,16 +62,15 @@ export async function gradeSubmission(input: {
 
   // ── Marks (code only) ───
   const scored = scoreSubmission(rubric, submission, verdicts);
-  const coaching = pickCoaching(rubric, scored.rows);
+  const plan = planNote(rubric, scored);
+  const forbiddenTerms = [...rubric.forbiddenTerms, ...(input.extraForbiddenTerms ?? [])];
 
   // ── Manager note ───
-  const draft = input.openai
-    ? await writeNote(input.openai, rubric.note, { submission, quotes: scored.verifiedQuotes, coaching }, rubric.id)
-    : null;
+  const draft = input.openai ? await writeNote(input.openai, rubric.note, { ...plan, submission }, rubric.id) : null;
   const noteProblems = draft
     ? findNoteProblems(draft, {
         submission,
-        forbiddenTerms: [...rubric.forbiddenTerms, ...(input.extraForbiddenTerms ?? [])],
+        forbiddenTerms,
         protectedTexts: aiChecksOf(rubric).flatMap((check) => [check.statement, ...(check.needs ? [check.needs] : [])]),
       })
     : ["no note"];
@@ -84,6 +85,6 @@ export async function gradeSubmission(input: {
     total: scored.total,
     rows: scored.rows,
     flags: noteProblems.length > 0 ? [...scored.flags, `note-code-built:${noteProblems.join(",")}`] : scored.flags,
-    note: draft && noteProblems.length === 0 ? draft : buildCodeNote(rubric.note, coaching),
+    note: draft && noteProblems.length === 0 ? draft : buildCodeNote(rubric.note, plan, forbiddenTerms),
   };
 }

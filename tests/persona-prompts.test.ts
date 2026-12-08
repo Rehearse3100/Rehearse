@@ -11,7 +11,8 @@
  * prompt text itself. The same reachability guard covers the shared call brain's card
  * text: lib/server/call-prompt.ts (the shared rules) and lib/server/tempo-call-cards.ts
  * (the Dana and Dr. Kim cards), and every file under lib/server/scoring/ (the rubric
- * engine and its rubrics), which no browser file may import at all, not even for a type.
+ * engine, its rubrics and the Prospecting scoring config) plus lib/server/tempo-prospecting-grading.ts,
+ * which no browser file may import at all, not even for a type.
  */
 
 import { createHash } from "node:crypto";
@@ -169,18 +170,28 @@ describe("the prompts stay on the server", () => {
     expect(runtimeImports(path.join(ROOT, "app", "api", "chat", "route.ts"))).toContain(serverModule);
   });
 
-  it("no \"use client\" file reaches anything under lib/server/scoring/ (the rubric engine), nor imports it even for a type", () => {
+  it("no \"use client\" file reaches anything under lib/server/scoring/ (the rubric engine) or the Tempo Prospecting grading module, nor imports them even for a type", () => {
     const scoringDir = path.join(ROOT, "lib", "server", "scoring");
-    const scoringModules = sourceFiles(scoringDir);
+    const gradingModule = path.join(ROOT, "lib", "server", "tempo-prospecting-grading.ts");
+    const scoringModules = [...sourceFiles(scoringDir), gradingModule];
     expect(scoringModules.map((file) => path.relative(scoringDir, file))).toEqual(
-      expect.arrayContaining(["grade.ts", "judge.ts", "marks.ts", "note.ts", "rubric.ts", path.join("rubrics", "tempo-icp.ts")])
+      expect.arrayContaining([
+        "grade.ts",
+        "judge.ts",
+        "marks.ts",
+        "note.ts",
+        "rubric.ts",
+        path.join("rubrics", "tempo-icp.ts"),
+        path.join("rubrics", "tempo-opening-message.ts"),
+        path.join("rubrics", "tempo-prospecting.ts"),
+      ])
     );
     const reachable = reachableFromClient();
     for (const moduleFile of scoringModules) {
       expect(reachable.has(moduleFile), path.relative(ROOT, moduleFile)).toBe(false);
     }
-    // Type-only imports are erased at runtime, but a browser file may not name the folder in any import.
-    const scoringImport = /(?:from|import)\s*\(?\s*["'][^"']*server\/scoring[^"']*["']/;
+    // Type-only imports are erased at runtime, but a browser file may not name them in any import.
+    const scoringImport = /(?:from|import)\s*\(?\s*["'][^"']*server\/(?:scoring|tempo-prospecting-grading)[^"']*["']/;
     for (const file of Array.from(reachable)) {
       expect(scoringImport.test(readFileSync(file, "utf8")), path.relative(ROOT, file)).toBe(false);
     }
@@ -188,7 +199,10 @@ describe("the prompts stay on the server", () => {
     for (const moduleFile of scoringModules) {
       expect(readFileSync(moduleFile, "utf8"), path.relative(ROOT, moduleFile)).toContain('if (typeof window !== "undefined")');
     }
-    // The ICP route is the engine's server-side reader.
-    expect(runtimeImports(path.join(ROOT, "app", "api", "student", "icp-check", "route.ts"))).toContain(path.join(scoringDir, "grade.ts"));
+    // The ICP and complete-stage routes are the server-side readers, through the grading module.
+    expect(runtimeImports(gradingModule)).toContain(path.join(scoringDir, "grade.ts"));
+    for (const route of ["icp-check", "complete-stage"]) {
+      expect(runtimeImports(path.join(ROOT, "app", "api", "student", route, "route.ts")), route).toContain(gradingModule);
+    }
   });
 });
