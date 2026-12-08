@@ -176,6 +176,7 @@ describe("the prompts stay on the server", () => {
     const scoringModules = [...sourceFiles(scoringDir), gradingModule];
     expect(scoringModules.map((file) => path.relative(scoringDir, file))).toEqual(
       expect.arrayContaining([
+        "badges.ts",
         "grade.ts",
         "judge.ts",
         "marks.ts",
@@ -199,9 +200,10 @@ describe("the prompts stay on the server", () => {
     for (const moduleFile of scoringModules) {
       expect(readFileSync(moduleFile, "utf8"), path.relative(ROOT, moduleFile)).toContain('if (typeof window !== "undefined")');
     }
-    // The ICP and complete-stage routes are the server-side readers, through the grading module.
+    // The ICP, complete-stage and grade-badges routes are the server-side readers, through the grading module.
     expect(runtimeImports(gradingModule)).toContain(path.join(scoringDir, "grade.ts"));
-    for (const route of ["icp-check", "complete-stage"]) {
+    expect(runtimeImports(gradingModule)).toContain(path.join(scoringDir, "badges.ts"));
+    for (const route of ["icp-check", "complete-stage", "grade-badges"]) {
       expect(runtimeImports(path.join(ROOT, "app", "api", "student", route, "route.ts")), route).toContain(gradingModule);
     }
   });

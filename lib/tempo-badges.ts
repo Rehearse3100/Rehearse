@@ -1,7 +1,9 @@
 /**
  * tempo-badges.ts
- * Badge definitions and GPT-based detection for Tempo stages.
- * Wired from POST /api/student/complete-stage; results stored in stage_scores.badges_earned.
+ * Badge definitions for Tempo stages, and GPT-based detection for every badge stage but
+ * Prospecting, whose badges are decided by code from its scoring results
+ * (lib/server/tempo-prospecting-grading.ts). Wired from POST /api/student/complete-stage
+ * and POST /api/student/grade-badges; results stored in stage_scores.badges_earned.
  */
 
 import OpenAI from "openai";
@@ -219,6 +221,9 @@ export type TempoBadgeStage =
   | "presentation"
   | "close";
 
+/** The badge stages graded by GPT: every one but Prospecting. */
+export type AiBadgeStage = Exclude<TempoBadgeStage, "prospecting">;
+
 /** Negotiation badges judged by GPT (neg_closed_deal is deterministic). */
 const NEGOTIATION_GPT_BADGE_IDS = [
   "neg_defended_value",
@@ -235,10 +240,6 @@ const DISCOVERY_BADGE_IDS: ReadonlySet<string> = new Set(
 
 const OBJECTION_BADGE_IDS: ReadonlySet<string> = new Set(
   OBJECTION_BADGES.map((badge) => badge.id)
-);
-
-const PROSPECTING_BADGE_IDS: ReadonlySet<string> = new Set(
-  PROSPECTING_BADGES.map((badge) => badge.id)
 );
 
 const PRESENTATION_BADGE_IDS: ReadonlySet<string> = new Set(
@@ -308,31 +309,6 @@ Use only the badge IDs listed above. If none were earned, return {"badgesEarned"
 }
 
 /**
- * Builds the Prospecting badge-detection system prompt with full earn criteria.
- */
-function buildProspectingBadgePrompt(hasCrmFields: boolean): string {
-  const crmCriteria = hasCrmFields
-    ? `- pros_real_trigger: CRM trigger field is specific and credible (a real timing reason), not generic filler
-- pros_business_issue_led: CRM whyFit leads with a plausible business issue/pain for the account, not a feature pitch
-`
-    : "";
-
-  return `You are a sales coach evaluating a Tempo Prospecting stage submission (JSON with chatMessages from an AI research agent, selfCheck, and draft openingMessage) plus optional CRM log fields.
-
-Award a badge ONLY when the submission clearly shows the criterion was met. Be strict — do not award on weak or ambiguous evidence. Prefer an empty list over false positives.
-
-Badge criteria (award the ID only if earned):
-- pros_guardrails: chatMessages / selfCheck show the student verifying claims or flagging unverified AI output, not blind trust of whatever the AI produced
-- pros_reusable_system: chatMessages show a generalized reusable research approach, not a one-off hardcoded lookup for this account only
-- pros_directed_agent: chatMessages show the student pushing back, correcting, or refining the AI's output — not just accepting the first response
-${crmCriteria}
-Return ONLY valid JSON in this exact shape, nothing else:
-{"badgesEarned":["pros_directed_agent"]}
-
-Use only the badge IDs listed above. If none were earned, return {"badgesEarned":[]}.`;
-}
-
-/**
  * Builds the Presentation badge-detection system prompt with full earn criteria.
  */
 function buildPresentationBadgePrompt(): string {
@@ -376,21 +352,17 @@ Return ONLY valid JSON in this exact shape, nothing else:
 Use only the four badge IDs listed above. If none were earned, return {"badgesEarned":[]}.`;
 }
 
-const CRM_DEPENDENT_BADGE_IDS: Record<
-  "prospecting" | "discovery" | "objections",
-  readonly string[]
-> = {
-  prospecting: ["pros_real_trigger", "pros_business_issue_led"],
+const CRM_DEPENDENT_BADGE_IDS: Record<"discovery" | "objections", readonly string[]> = {
   discovery: ["disc_business_issue", "disc_value_buyer", "disc_personal_value"],
   objections: ["obj_business_issue", "obj_cost_value", "obj_differentiated"],
 };
 
 /**
- * Returns the allowed badge ID set for a Tempo badge stage.
+ * Returns the allowed badge ID set for a GPT-graded badge stage.
  * When CRM fields are missing, CRM-dependent badges are excluded (not earned).
  */
 function allowedBadgeIdsForStage(
-  stage: TempoBadgeStage,
+  stage: AiBadgeStage,
   crmFields: Record<string, string> | null
 ): ReadonlySet<string> {
   const base = (() => {
@@ -399,8 +371,6 @@ function allowedBadgeIdsForStage(
         return DISCOVERY_BADGE_IDS;
       case "objections":
         return OBJECTION_BADGE_IDS;
-      case "prospecting":
-        return PROSPECTING_BADGE_IDS;
       case "presentation":
         return PRESENTATION_BADGE_IDS;
       case "close":
@@ -408,7 +378,7 @@ function allowedBadgeIdsForStage(
     }
   })();
 
-  if (crmFields !== null || (stage !== "prospecting" && stage !== "discovery" && stage !== "objections")) {
+  if (crmFields !== null || (stage !== "discovery" && stage !== "objections")) {
     return base;
   }
 
@@ -420,7 +390,7 @@ function allowedBadgeIdsForStage(
  * Returns the GPT system prompt for stages judged entirely by the model.
  */
 function systemPromptForStage(
-  stage: Exclude<TempoBadgeStage, "close">,
+  stage: Exclude<AiBadgeStage, "close">,
   hasCrmFields: boolean
 ): string {
   switch (stage) {
@@ -428,8 +398,6 @@ function systemPromptForStage(
       return buildDiscoveryBadgePrompt(hasCrmFields);
     case "objections":
       return buildObjectionBadgePrompt(hasCrmFields);
-    case "prospecting":
-      return buildProspectingBadgePrompt(hasCrmFields);
     case "presentation":
       return buildPresentationBadgePrompt();
   }
@@ -497,7 +465,7 @@ function filterBadgeIds(allowed: ReadonlySet<string>, ids: string[]): string[] {
  * Keeps only known badge IDs for the stage; drops duplicates and unknowns.
  */
 function filterKnownBadgeIds(
-  stage: TempoBadgeStage,
+  stage: AiBadgeStage,
   ids: string[],
   crmFields: Record<string, string> | null = null
 ): string[] {
@@ -612,13 +580,15 @@ async function detectNegotiationBadges(transcript: string): Promise<string[]> {
  * Detects which Tempo badges were earned from a stage transcript/submission.
  * Returns validated badge IDs, or [] on any failure (API error, bad JSON, empty material).
  *
- * @param stage - discovery | objections | prospecting | presentation | close
+ * Prospecting is not graded here: its badges are decided by code from its scoring results.
+ *
+ * @param stage - discovery | objections | presentation | close
  * @param transcript - stage transcript or JSON submission payload
  * @param crmFields - matching crm_log_entries.fields for CRM-dependent criteria, or null
  * @param discoveryPrep - optional Discovery pre-call OPC plan (disc_opc context only)
  */
 export async function detectTempoBadges(
-  stage: TempoBadgeStage,
+  stage: AiBadgeStage,
   transcript: string,
   crmFields: Record<string, string> | null = null,
   discoveryPrep: DiscoveryPreCallPrepPayload | null = null

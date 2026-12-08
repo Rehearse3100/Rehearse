@@ -6,11 +6,17 @@
  * and the results page calls it for any stage still pending. The submission is
  * read from stage_scores, never from the request. A claim id guards the final
  * write, so retries and parallel calls never double-grade or append badges.
+ * Tempo Prospecting makes no AI badge call: its badges are decided by code from the
+ * opening-message review (lib/server/tempo-prospecting-grading.ts). A review still
+ * pending is graded once more first; the recomputed Prospecting score is saved with the
+ * badges, and attempts.total_score is re-summed from the stage scores.
  */
 
 import { randomUUID } from "crypto";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
+import { gradeTempoProspectingBadges } from "@/lib/server/tempo-prospecting-grading";
 import { createServiceClient } from "@/lib/supabase/server";
 import {
   buildBadgeClaimFilter,
@@ -25,8 +31,26 @@ import { detectTempoBadges } from "@/lib/tempo-badges";
 export const maxDuration = 60;
 
 /**
- * Claims a pending (or stale) grading job for one stage, grades it with the
- * unchanged detectTempoBadges, and saves the result. Returns { status, badges }.
+ * Re-sums attempts.total_score from the stage scores (as complete-stage does) after a
+ * stage score changed. Failures are logged only: the badges are already saved.
+ */
+async function syncTotalScore(supabase: SupabaseClient, attemptId: string): Promise<void> {
+  const { data: scores, error } = await supabase.from("stage_scores").select("score").eq("attempt_id", attemptId);
+  if (error) {
+    console.error("[grade-badges] could not re-sum the total score:", error);
+    return;
+  }
+  const totalScore = ((scores ?? []) as Array<{ score: number }>).reduce((sum, row) => sum + row.score, 0);
+  const { error: updateError } = await supabase.from("attempts").update({ total_score: totalScore }).eq("id", attemptId);
+  if (updateError) {
+    console.error("[grade-badges] could not save the total score:", updateError);
+  }
+}
+
+/**
+ * Claims a pending (or stale) grading job for one stage, grades it (Tempo Prospecting by
+ * code from its scoring results, every other stage with the unchanged
+ * detectTempoBadges), and saves the result. Returns { status, badges }.
  */
 export async function POST(request: Request): Promise<NextResponse> {
   const auth = await requireStudentApi();
@@ -107,17 +131,28 @@ export async function POST(request: Request): Promise<NextResponse> {
       });
     }
 
-    // ── Grade with the same arguments complete-stage passed inline ───
+    // ── Grade: Tempo Prospecting by code; other stages with the arguments complete-stage passed inline ───
     let badges: string[] = [];
+    // The recomputed Prospecting stage score, when its opening message was graded once more.
+    let regradedScore: number | null = null;
     try {
       const transcript = typeof claimed.transcript === "string" ? claimed.transcript : "";
-      const { crmFields, discoveryPrepPayload } = await buildTempoBadgeInputs(
-        supabase,
-        attemptId,
-        stage,
-        transcript
-      );
-      badges = await detectTempoBadges(stage, transcript, crmFields, discoveryPrepPayload);
+      if (stage === "prospecting") {
+        ({ badges, regradedScore } = await gradeTempoProspectingBadges({
+          supabase,
+          attemptId,
+          simulationId: typeof attempt.simulation_id === "string" ? attempt.simulation_id : null,
+          transcript,
+        }));
+      } else {
+        const { crmFields, discoveryPrepPayload } = await buildTempoBadgeInputs(
+          supabase,
+          attemptId,
+          stage,
+          transcript
+        );
+        badges = await detectTempoBadges(stage, transcript, crmFields, discoveryPrepPayload);
+      }
     } catch (error) {
       // Same outcome as a failed inline grade today: no badges, never an error to the student.
       console.error("[grade-badges] grading failed; saving no badges:", error);
@@ -128,7 +163,11 @@ export async function POST(request: Request): Promise<NextResponse> {
     // no longer matches and this write does nothing, which is correct.
     const { error: saveError } = await supabase
       .from("stage_scores")
-      .update({ badges_earned: badges, badges_status: "done" })
+      .update({
+        badges_earned: badges,
+        badges_status: "done",
+        ...(regradedScore !== null ? { score: regradedScore } : {}),
+      })
       .eq("attempt_id", attemptId)
       .eq("stage", stage)
       .eq("badges_claim_id", claimId)
@@ -138,6 +177,10 @@ export async function POST(request: Request): Promise<NextResponse> {
       // The claim goes stale after BADGE_CLAIM_STALE_MS and can be re-claimed.
       console.error("[grade-badges] saving badges failed:", saveError);
       return NextResponse.json({ error: "Could not grade badges." }, { status: 500 });
+    }
+
+    if (regradedScore !== null) {
+      await syncTotalScore(supabase, attemptId);
     }
 
     return NextResponse.json({ status: "done", badges });

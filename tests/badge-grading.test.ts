@@ -18,7 +18,7 @@ import {
   readJoinedSimulationTitle,
 } from "@/lib/tempo-attempt";
 import { buildTempoBadgeInputs } from "@/lib/tempo-badge-inputs";
-import type { TempoBadgeStage } from "@/lib/tempo-badges";
+import type { AiBadgeStage, TempoBadgeStage } from "@/lib/tempo-badges";
 import { parseDiscoveryPreCallPrepFromTranscript } from "@/lib/tempo-discovery";
 
 // ── Fake read-only client (records every query) ───
@@ -131,19 +131,14 @@ const DISCOVERY_TRANSCRIPT = JSON.stringify({
   },
 });
 
+// Prospecting is not a case: its badges are no longer graded by GPT, so it has no inputs
+// (the old inline code's prospecting branch is kept above only as part of the verbatim copy).
 const INPUT_CASES: Array<{
   name: string;
-  stage: TempoBadgeStage;
+  stage: AiBadgeStage;
   rows: Record<string, unknown>;
   transcript: string;
 }> = [
-  {
-    name: "prospecting with a converted lead",
-    stage: "prospecting",
-    rows: { crm_leads: { trigger_event: "Opened 2 clinics", why_fit: null } },
-    transcript: "{}",
-  },
-  { name: "prospecting without a converted lead", stage: "prospecting", rows: {}, transcript: "{}" },
   {
     name: "discovery with CRM fields and a prep plan",
     stage: "discovery",

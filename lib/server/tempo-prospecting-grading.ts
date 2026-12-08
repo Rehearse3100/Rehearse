@@ -11,14 +11,20 @@
  *   and the first-try target-selection mark (stage_data.targetSelection, written by
  *   app/api/student/crm-leads/[leadId]/select), weighted by
  *   lib/server/scoring/rubrics/tempo-prospecting.ts; a part with no mark is left out and
- *   listed as missing.
- * gradeTempoProspectingSubmission runs the submit-time steps for app/api/student/complete-stage.
- * Nothing here is sent to the browser: icp-check returns only the ICP note and status, and
- * complete-stage returns none of these records.
+ *   listed as missing;
+ * - the Prospecting badges (decideProspectingBadges), decided by code from the saved
+ *   opening-message review by the config's badge rules, with no AI badge call; pending
+ *   while that review is pending.
+ * gradeTempoProspectingSubmission runs the submit-time steps for app/api/student/complete-stage;
+ * gradeTempoProspectingBadges runs app/api/student/grade-badges for Tempo Prospecting (a
+ * pending opening-message review graded once more, then the rules).
+ * Nothing here is sent to the browser: icp-check returns only the ICP note and status,
+ * complete-stage returns none of these records, and grade-badges returns only the badge ids.
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import OpenAI from "openai";
+import { evaluateBadgeRules } from "@/lib/server/scoring/badges";
 import { gradeSubmission } from "@/lib/server/scoring/grade";
 import { combineMarks, type ScoreResult } from "@/lib/server/scoring/marks";
 import { buildTempoIcpSubmission, TEMPO_ICP_RUBRIC } from "@/lib/server/scoring/rubrics/tempo-icp";
@@ -29,6 +35,7 @@ import {
 } from "@/lib/server/scoring/rubrics/tempo-opening-message";
 import { TEMPO_PROSPECTING_SCORING, type ProspectingScorePart } from "@/lib/server/scoring/rubrics/tempo-prospecting";
 import { isCloseMatch, similarity } from "@/lib/string-similarity";
+import type { ProspectingBadgeId } from "@/lib/tempo-badges";
 import {
   DEFAULT_PROSPECTING_WIZARD_STATE,
   ICP_FORM_FIELD_KEYS,
@@ -91,8 +98,11 @@ export function readIcpFields(raw: unknown): IcpFormFields | null {
   return Object.fromEntries(ICP_FORM_FIELD_KEYS.map((key) => [key, fields[key]])) as IcpFormFields;
 }
 
-/** True when stage_data.icp is the engine's record saved as "pending" (records saved before tempo-icp-v2 are not). */
-export function isPendingIcpReview(raw: unknown): boolean {
+/**
+ * True when a saved review (stage_data.icp or stage_data.openingMessageReview) is the
+ * engine's record saved as "pending" (ICP records saved before tempo-icp-v2 are not).
+ */
+export function isPendingReview(raw: unknown): boolean {
   return isRecord(raw) && raw.status === "pending";
 }
 
@@ -137,6 +147,22 @@ export async function gradeTempoIcp(input: {
 
 /** The longest opening message sent to the judge (the wizard's gate is 120 words, far below this). */
 const MAX_OPENING_MESSAGE_CHARS = 2000;
+
+/**
+ * The opening message that was submitted: the stage transcript's openingMessage, else the
+ * draft saved in stage_data, else "".
+ */
+export function readSubmittedOpeningMessage(transcript: string, stageData: Record<string, unknown>): string {
+  try {
+    const parsed = transcript.trim() ? (JSON.parse(transcript) as unknown) : null;
+    if (isRecord(parsed) && typeof parsed.openingMessage === "string") {
+      return parsed.openingMessage;
+    }
+  } catch {
+    /* not JSON: fall back to the saved draft */
+  }
+  return typeof stageData.openingMessage === "string" ? stageData.openingMessage : "";
+}
 
 /** The hidden directory columns, other than the keyed trigger, that the note may never contain. */
 const OTHER_HIDDEN_COLUMNS = ["class", "subtype", "fit_rank", "trigger_quality", "best_contact", "why"] as const;
@@ -290,7 +316,7 @@ export async function gradeTempoProspectingSubmission(input: {
 }): Promise<TempoProspectingGrades> {
   const { supabase, attemptId, simulationId, stageData } = input;
   const openai = createScoringClient("complete-stage");
-  const icpFields = isPendingIcpReview(stageData.icp) ? readIcpFields(stageData) : null;
+  const icpFields = isPendingReview(stageData.icp) ? readIcpFields(stageData) : null;
   const feedbackSeen = isRecord(stageData.icp) && stageData.icp.feedbackSeen === true;
 
   const [regradedIcp, openingMessageReview] = await Promise.all([
@@ -305,4 +331,100 @@ export async function gradeTempoProspectingSubmission(input: {
     input.now ?? new Date()
   );
   return { regradedIcp, openingMessageReview, prospectingScore };
+}
+
+/** stage_scores.score for a Prospecting score record: the score, or 0 when no part has a mark (the column can't be empty). */
+export function prospectingStageScore(record: ProspectingScoreRecord): number {
+  return record.score ?? 0;
+}
+
+/**
+ * Saves the submit-time grades into attempts.stage_data (icp when it was graded once more,
+ * openingMessageReview, prospectingScore), merged into a fresh read so wizard autosaves
+ * made while grading ran are kept. Returns the merged stage_data, or null when the save
+ * failed (logged).
+ */
+export async function saveTempoProspectingGrades(
+  supabase: SupabaseClient,
+  attemptId: string,
+  grades: TempoProspectingGrades,
+  stageData: Record<string, unknown>
+): Promise<Record<string, unknown> | null> {
+  const gradesPatch: Record<string, unknown> = {
+    ...(grades.regradedIcp ? { icp: grades.regradedIcp } : {}),
+    openingMessageReview: grades.openingMessageReview,
+    prospectingScore: grades.prospectingScore,
+  };
+  const { data: latest } = await supabase.from("attempts").select("stage_data").eq("id", attemptId).single();
+  const latestStageData = ((latest?.stage_data as Record<string, unknown> | null) ?? stageData) as Record<string, unknown>;
+  const merged = { ...latestStageData, ...gradesPatch };
+  const { error } = await supabase.from("attempts").update({ stage_data: merged }).eq("id", attemptId);
+  if (error) {
+    console.error("[tempo-prospecting-grading] could not save the Prospecting grades:", error);
+    return null;
+  }
+  return merged;
+}
+
+// ── Badges ───
+
+/**
+ * The Prospecting badges earned, decided by code from the saved opening-message review by
+ * the config's rules (no AI badge call); null while that review is pending, so the badges
+ * stay pending.
+ */
+export function decideProspectingBadges(openingMessageReview: unknown): ProspectingBadgeId[] | null {
+  if (isPendingReview(openingMessageReview)) {
+    return null;
+  }
+  return evaluateBadgeRules(TEMPO_PROSPECTING_SCORING.badgeRules, { openingMessageReview });
+}
+
+/** What grade-badges saves for Tempo Prospecting. */
+export type TempoProspectingBadgeGrades = {
+  badges: ProspectingBadgeId[];
+  /** stage_scores.score recomputed after grading once more; null when nothing was graded again (the saved score stands). */
+  regradedScore: number | null;
+};
+
+/**
+ * grade-badges for Tempo Prospecting, with no AI badge call. If the saved opening-message
+ * review is pending, the submission is graded once more (gradeTempoProspectingSubmission,
+ * with the opening message from the saved stage transcript) and the grades and the
+ * recomputed Prospecting score are saved to stage_data; then the badges come from the
+ * rules (none while the review is still pending). Throws when stage_data can't be read
+ * or the grades can't be saved.
+ */
+export async function gradeTempoProspectingBadges(input: {
+  supabase: SupabaseClient;
+  attemptId: string;
+  simulationId: string | null;
+  transcript: string;
+  now?: Date;
+}): Promise<TempoProspectingBadgeGrades> {
+  const { supabase, attemptId } = input;
+  const { data, error } = await supabase.from("attempts").select("stage_data").eq("id", attemptId).single();
+  if (error) {
+    throw new Error("could not load the attempt's stage_data");
+  }
+  const raw: unknown = data?.stage_data;
+  const stageData = isRecord(raw) ? raw : {};
+  if (!isPendingReview(stageData.openingMessageReview)) {
+    return { badges: decideProspectingBadges(stageData.openingMessageReview) ?? [], regradedScore: null };
+  }
+  const grades = await gradeTempoProspectingSubmission({
+    supabase,
+    attemptId,
+    simulationId: input.simulationId,
+    stageData,
+    openingMessage: readSubmittedOpeningMessage(input.transcript, stageData),
+    now: input.now,
+  });
+  if (!(await saveTempoProspectingGrades(supabase, attemptId, grades, stageData))) {
+    throw new Error("could not save the Prospecting grades");
+  }
+  return {
+    badges: decideProspectingBadges(grades.openingMessageReview) ?? [],
+    regradedScore: prospectingStageScore(grades.prospectingScore),
+  };
 }

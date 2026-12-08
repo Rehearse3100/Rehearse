@@ -5,7 +5,8 @@
  * against a fake database client. Auth, OpenAI grading, and lead conversion are mocked;
  * nothing touches the network or the live database (Tempo Prospecting's submit-time
  * grading runs with no API key, so it saves "pending"; tests/prospecting-score.test.ts
- * covers it).
+ * covers it and its badges, which are decided by code). Every other badge stage keeps
+ * its GPT grading; Prospecting outside Tempo earns no badges.
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -210,6 +211,29 @@ describe("POST /api/student/grade-badges", () => {
     expect(typeof claim.values?.badges_claim_id).toBe("string");
   });
 
+  it.each(["discovery", "objections", "presentation", "close"] as const)(
+    "%s: still graded by detectTempoBadges, with the score left alone",
+    async (stage) => {
+      state.respond = (query) => {
+        if (query.table === "attempts") {
+          return { data: TEMPO_ATTEMPT, error: null };
+        }
+        if (query.op === "update" && query.values?.badges_status === "grading") {
+          return { data: [{ transcript: "SAVED SUBMISSION" }], error: null };
+        }
+        return { data: null, error: null };
+      };
+
+      const res = await gradeBadges(jsonRequest("http://x/api/student/grade-badges", { attemptId: "attempt-1", stage }));
+      expect(await res.json()).toEqual({ status: "done", badges: ["pres_roi_quantified"] });
+      expect(detectTempoBadges).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(detectTempoBadges).mock.calls[0]?.[0]).toBe(stage);
+      const save = findQuery("stage_scores", "update", (q) => q.values?.badges_status === "done");
+      expect(save.values).toEqual({ badges_earned: ["pres_roi_quantified"], badges_status: "done" });
+      expect(state.queries.some((q) => q.table === "attempts" && q.op === "update")).toBe(false);
+    }
+  );
+
   it("does not grade again when the row is not claimable; reports the current row", async () => {
     state.respond = (query) => {
       if (query.table === "attempts") {
@@ -329,6 +353,26 @@ describe("POST /api/student/complete-stage", () => {
       transcript: BODY.transcript,
       badges_earned: ["pres_roi_quantified"],
     });
+  });
+
+  it("Legacy Prospecting: no AI badge call and no badges, in exactly the old row", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    state.respond = respondForAttempt(LEGACY_ATTEMPT);
+    const res = await completeStageRoute(
+      jsonRequest("http://x/api/student/complete-stage", { ...BODY, stage: "prospecting", transcript: "Rep: hello" })
+    );
+
+    expect(await res.json()).toEqual({ nextStage: "discovery", totalScore: 0 });
+    expect(detectTempoBadges).not.toHaveBeenCalled();
+    expect(findQuery("stage_scores", "upsert").values).toEqual({
+      attempt_id: "attempt-1",
+      stage: "prospecting",
+      score: 0,
+      feedback: BODY.feedback,
+      transcript: "Rep: hello",
+      badges_earned: [],
+    });
+    errorSpy.mockRestore();
   });
 
   it("Prospecting: the transcript carries the ICP note, status and rubric version, never the mark, rows or flags", async () => {

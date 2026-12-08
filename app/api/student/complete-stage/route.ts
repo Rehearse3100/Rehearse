@@ -4,21 +4,29 @@
  * Uses service role because students do not have Supabase auth sessions.
  * Tempo attempts save badges as 'pending' and reply with badgesPending: true;
  * the browser then calls POST /api/student/grade-badges. Legacy attempts still
- * grade badges inline here.
+ * grade badges inline here, except Prospecting, which earns no badges outside Tempo.
  * Tempo Prospecting is scored here, on the server (lib/server/tempo-prospecting-grading.ts):
  * the ICP is graded once more if it is still pending, the opening message is graded, and
  * the Prospecting score (the weighted ICP, opening-message and target-selection marks) is
  * saved as stage_scores.score with a fixed feedback sentence; any score or feedback the
  * browser sends for it is ignored. The records and the breakdown go to attempts.stage_data
- * (icp, openingMessageReview, prospectingScore) and never into the response. Every other
- * stage keeps the browser's score and feedback as before.
+ * (icp, openingMessageReview, prospectingScore) and never into the response. Its badges
+ * are decided by code from the opening-message review in the same save (badges_status
+ * 'done'), with no AI badge grading; they stay 'pending' only while that review is
+ * pending. Every other stage keeps the browser's score and feedback as before.
  */
 
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import { readIcpNoteView } from "@/lib/icp-note";
 import { TEMPO_PROSPECTING_SCORING } from "@/lib/server/scoring/rubrics/tempo-prospecting";
-import { gradeTempoProspectingSubmission } from "@/lib/server/tempo-prospecting-grading";
+import {
+  decideProspectingBadges,
+  gradeTempoProspectingSubmission,
+  prospectingStageScore,
+  readSubmittedOpeningMessage,
+  saveTempoProspectingGrades,
+} from "@/lib/server/tempo-prospecting-grading";
 import { getNextStage } from "@/lib/stages";
 import { createServiceClient } from "@/lib/supabase/server";
 import { isTempoAttempt, readJoinedSimulationTitle } from "@/lib/tempo-attempt";
@@ -26,6 +34,9 @@ import { buildTempoBadgeInputs } from "@/lib/tempo-badge-inputs";
 import { detectTempoBadges } from "@/lib/tempo-badges";
 import { convertLead } from "@/lib/tempo-lead-conversion";
 import type { SimulationStage } from "@/types";
+
+/** Tempo Prospecting's Submit waits for the AI grading (the ICP once more if pending, and the opening message). */
+export const maxDuration = 60;
 
 type CompleteStageBody = {
   attemptId?: string;
@@ -43,26 +54,10 @@ type StageScoreUpsert = {
   feedback: string;
   transcript: string;
   badges_earned: string[];
-  badges_status?: "pending";
+  badges_status?: "pending" | "done";
   badges_claimed_at?: null;
   badges_claim_id?: null;
 };
-
-/**
- * The opening message that was submitted: the transcript's openingMessage, else the
- * draft saved in stage_data, else "".
- */
-function readSubmittedOpeningMessage(transcript: string, stageData: Record<string, unknown>): string {
-  try {
-    const parsed = transcript.trim() ? (JSON.parse(transcript) as unknown) : null;
-    if (parsed && typeof parsed === "object" && typeof (parsed as Record<string, unknown>).openingMessage === "string") {
-      return (parsed as Record<string, string>).openingMessage;
-    }
-  } catch {
-    /* not JSON: fall back to the saved draft */
-  }
-  return typeof stageData.openingMessage === "string" ? stageData.openingMessage : "";
-}
 
 /**
  * Upserts a stage score and updates attempt progress for the logged-in student.
@@ -105,6 +100,9 @@ export async function POST(request: Request): Promise<NextResponse> {
     );
     let stageData = (attempt.stage_data ?? {}) as Record<string, unknown>;
     let stageScore = clientScore;
+    // Set only for Tempo stages (legacy rows keep today's six columns).
+    let badgesStatus: "pending" | "done" | null = null;
+    let badgesEarned: string[] = [];
 
     // Tempo Prospecting: graded and scored here; the browser's score is ignored.
     if (stage === "prospecting" && isTempo) {
@@ -115,27 +113,20 @@ export async function POST(request: Request): Promise<NextResponse> {
         stageData,
         openingMessage: readSubmittedOpeningMessage(typeof transcript === "string" ? transcript : "", stageData),
       });
-      const gradesPatch: Record<string, unknown> = {
-        ...(grades.regradedIcp ? { icp: grades.regradedIcp } : {}),
-        openingMessageReview: grades.openingMessageReview,
-        prospectingScore: grades.prospectingScore,
-      };
-      // Re-read stage_data so wizard autosaves made while grading ran are kept.
-      const { data: latest } = await supabase.from("attempts").select("stage_data").eq("id", attemptId).single();
-      const latestStageData = ((latest?.stage_data as Record<string, unknown> | null) ?? stageData) as Record<string, unknown>;
-      const { error: gradesError } = await supabase
-        .from("attempts")
-        .update({ stage_data: { ...latestStageData, ...gradesPatch } })
-        .eq("id", attemptId);
-      if (gradesError) {
-        console.error("[complete-stage] could not save the Prospecting grades:", gradesError);
+      const savedStageData = await saveTempoProspectingGrades(supabase, attemptId, grades, stageData);
+      if (!savedStageData) {
         return NextResponse.json({ error: "Could not save stage progress." }, { status: 500 });
       }
-      stageData = { ...latestStageData, ...gradesPatch };
+      stageData = savedStageData;
       if (grades.prospectingScore.score === null) {
         console.error("[complete-stage] no Prospecting part has a mark yet; saving 0 (see stage_data.prospectingScore.missing).");
       }
-      stageScore = { score: grades.prospectingScore.score ?? 0, feedback: TEMPO_PROSPECTING_SCORING.feedback };
+      stageScore = { score: prospectingStageScore(grades.prospectingScore), feedback: TEMPO_PROSPECTING_SCORING.feedback };
+      // Its badges are decided by code from the scoring results, in this same save; they
+      // stay pending (for grade-badges) only while the opening-message review is pending.
+      const decidedBadges = decideProspectingBadges(grades.openingMessageReview);
+      badgesStatus = decidedBadges ? "done" : "pending";
+      badgesEarned = decidedBadges ?? [];
     }
 
     if (!stageScore) {
@@ -200,18 +191,17 @@ export async function POST(request: Request): Promise<NextResponse> {
       }
     }
 
-    const isBadgeStage =
+    const isAiBadgeStage =
       stage === "discovery" ||
       stage === "objections" ||
-      stage === "prospecting" ||
       stage === "presentation" ||
       stage === "close";
-    // Tempo attempts grade badges after this save (grade-badges route), so Submit
-    // never waits on the badge grader.
-    const defersBadges = isBadgeStage && isTempo;
-
-    let badgesEarned: string[] = [];
-    if (isBadgeStage && !defersBadges) {
+    // Prospecting never has AI badges: Tempo's are decided above by code, and Prospecting
+    // outside Tempo earns none. Other Tempo stages grade badges after this save
+    // (grade-badges route), so Submit never waits on the badge grader.
+    if (isAiBadgeStage && isTempo) {
+      badgesStatus = "pending";
+    } else if (isAiBadgeStage) {
       const { crmFields, discoveryPrepPayload } = await buildTempoBadgeInputs(
         supabase,
         attemptId,
@@ -228,7 +218,8 @@ export async function POST(request: Request): Promise<NextResponse> {
     }
 
     // Legacy rows keep today's six columns; Tempo rows also reset the grading state,
-    // so re-submitting a Tempo stage sends it back to pending and it is graded again.
+    // so re-submitting a Tempo stage sends it back to pending (or done, for Prospecting
+    // badges decided here) and it is graded again.
     const scoreRow: StageScoreUpsert = {
       attempt_id: attemptId,
       stage,
@@ -236,8 +227,8 @@ export async function POST(request: Request): Promise<NextResponse> {
       feedback: stageScore.feedback,
       transcript: transcriptToStore,
       badges_earned: badgesEarned,
-      ...(defersBadges
-        ? { badges_status: "pending", badges_claimed_at: null, badges_claim_id: null }
+      ...(badgesStatus
+        ? { badges_status: badgesStatus, badges_claimed_at: null, badges_claim_id: null }
         : {}),
     };
     const { error: upsertError } = await supabase
@@ -249,7 +240,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: "Could not save stage progress." }, { status: 500 });
     }
 
-    const pendingFlag = defersBadges ? { badgesPending: true } : {};
+    const pendingFlag = badgesStatus === "pending" ? { badgesPending: true } : {};
 
     const { data: scores } = await supabase
       .from("stage_scores")

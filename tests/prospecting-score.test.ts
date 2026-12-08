@@ -13,13 +13,19 @@
  *   included;
  * - complete-stage: Tempo Prospecting graded and scored on the server (a still-pending ICP
  *   graded once more first), the browser's score ignored there and honoured elsewhere,
- *   and a response that carries no marks or breakdown.
+ *   and a response that carries no marks or breakdown;
+ * - the Prospecting badges, decided by code from the opening-message review (each rule
+ *   earned and not, the Build Your Agent badges never), saved with the score at submit
+ *   and pending only while the review is pending; grade-badges grading a pending review
+ *   once more with no AI badge call; and badges never changing the score.
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as selectLead } from "@/app/api/student/crm-leads/[leadId]/select/route";
 import { POST as completeStage } from "@/app/api/student/complete-stage/route";
+import { POST as gradeBadges } from "@/app/api/student/grade-badges/route";
 import { DEFAULT_CLASS_ID, TEMPO_SIMULATION_ID } from "@/lib/constants";
+import { evaluateBadgeRules } from "@/lib/server/scoring/badges";
 import { combineMarks, planNote, recordFirstOutcome } from "@/lib/server/scoring/marks";
 import { buildCodeNote, findNoteProblems, NOTE_MAX_WORDS } from "@/lib/server/scoring/note";
 import { aiChecksOf, cleanSubmission, validateRubric, type RowOutcome } from "@/lib/server/scoring/rubric";
@@ -30,7 +36,13 @@ import {
   OPENING_MESSAGE_MAX_WORDS,
 } from "@/lib/server/scoring/rubrics/tempo-opening-message";
 import { TEMPO_PROSPECTING_SCORING } from "@/lib/server/scoring/rubrics/tempo-prospecting";
-import { buildProspectingScore, pickDirectoryRow, pickSelectedLead } from "@/lib/server/tempo-prospecting-grading";
+import {
+  buildProspectingScore,
+  decideProspectingBadges,
+  pickDirectoryRow,
+  pickSelectedLead,
+} from "@/lib/server/tempo-prospecting-grading";
+import { detectTempoBadges, PROSPECTING_BADGES } from "@/lib/tempo-badges";
 
 // ── Fakes ───
 
@@ -40,6 +52,7 @@ type Query = {
   columns?: string;
   values?: Record<string, unknown>;
   eqs: Array<[string, unknown]>;
+  or?: string;
 };
 
 type ChatRequest = { messages: Array<{ role: string; content: string }>; response_format?: unknown };
@@ -57,6 +70,8 @@ const state = vi.hoisted(() => ({
   leads: [] as Array<Record<string, unknown>>,
   directory: [] as Array<Record<string, unknown>>,
   savedScore: 0,
+  /** stage_scores.transcript, as grade-badges claims it. */
+  savedTranscript: "",
   answers: {} as Answers,
   create: vi.fn(),
 }));
@@ -111,6 +126,16 @@ function respond(query: Query): { data: unknown; error: null } {
     state.savedScore = Number(query.values?.score);
     return { data: null, error: null };
   }
+  if (query.table === "stage_scores" && query.op === "update") {
+    // grade-badges: the claim returns the saved submission; the final write may carry a score.
+    if (query.values?.badges_status === "grading") {
+      return { data: [{ transcript: state.savedTranscript }], error: null };
+    }
+    if (typeof query.values?.score === "number") {
+      state.savedScore = query.values.score;
+    }
+    return { data: null, error: null };
+  }
   if (query.table === "stage_scores") {
     return { data: [{ score: state.savedScore }], error: null };
   }
@@ -139,6 +164,10 @@ vi.mock("@/lib/supabase/server", () => ({
         },
         eq(column: string, value: unknown) {
           query.eqs.push([column, value]);
+          return builder;
+        },
+        or(filter: string) {
+          query.or = filter;
           return builder;
         },
         maybeSingle: () => Promise.resolve(respond(query)),
@@ -302,6 +331,8 @@ const savedStageData = (): Record<string, unknown> => (state.attempt.stage_data 
 beforeEach(() => {
   state.queries = [];
   state.savedScore = 0;
+  state.savedTranscript = "";
+  vi.mocked(detectTempoBadges).mockClear();
   state.directory = DIRECTORY;
   state.leads = [
     { company_name: "Falcon Market", status: "shortlisted", updated_at: "2026-12-05T00:00:00.000Z" },
@@ -565,7 +596,7 @@ describe("complete-stage: Tempo Prospecting is graded and scored on the server",
     const res = await postComplete(prospectingBody({ score: 95, feedback: "Great job!" }));
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
-    expect(body).toEqual({ nextStage: "discovery", totalScore: 81, badgesPending: true });
+    expect(body).toEqual({ nextStage: "discovery", totalScore: 81 });
     expect(JSON.stringify(body)).not.toMatch(/mark|parts|weights|missing|prospectingScore|openingMessageReview|targetSelection|8\.3/);
 
     // (3 × 8 + 2 × 8.3 + 1 × 8) / 6 = 8.1 → 81; the browser's 95 and feedback are ignored.
@@ -685,5 +716,230 @@ describe("complete-stage: every other stage keeps the browser's score", () => {
       expect(await res.json()).toEqual({ error: "Missing required fields." });
     }
     expect(upsertedRow()).toBeUndefined();
+  });
+});
+
+// ── Prospecting badges ───
+
+type Level = "yes" | "partly" | "no";
+
+/** A saved opening-message review with these check levels; a voided check is a yes whose quote wasn't found (no credit). */
+function reviewWith(
+  levels: Record<string, Level>,
+  options: { status?: "graded" | "pending"; voided?: readonly string[] } = {}
+): Record<string, unknown> {
+  const credit: Record<Level, number> = { yes: 1, partly: 0.5, no: 0 };
+  const checks = Object.entries(levels).map(([id, level]) => {
+    const isVoided = options.voided?.includes(id) ?? false;
+    return { id, level, credit: isVoided ? 0 : credit[level], quoteVerified: level !== "no" && !isVoided };
+  });
+  return {
+    rubricId: "tempo-opening-message",
+    rubricVersion: "tempo-opening-v1",
+    status: options.status ?? "graded",
+    mark: 5,
+    total: 50,
+    rows: [{ id: "row", credit: 0, outcome: "partial", checks }],
+    flags: [],
+    note: "Saved note.",
+    gradedAt: "2026-12-07T00:00:00.000Z",
+  };
+}
+
+const EVERY_CHECK_YES: Record<string, Level> = {
+  trigger_named: "yes",
+  trigger_reason_now: "yes",
+  problem_first: "yes",
+  problem_named: "yes",
+  one_capability: "yes",
+  length: "yes",
+  single_request: "yes",
+  low_commitment: "yes",
+};
+
+const AGENT_BADGE_IDS = ["pros_guardrails", "pros_reusable_system", "pros_directed_agent"];
+
+/** The opening judge marking every check yes, quoting MESSAGE. */
+const EVERY_CHECK_YES_VERDICTS = JSON.stringify({
+  checks: [
+    { id: "trigger_named", level: "yes", quote: "opening your eighth clinic last month" },
+    { id: "trigger_reason_now", level: "yes", quote: "congratulations on opening your eighth clinic" },
+    { id: "problem_first", level: "yes", quote: "the phones at the front desk never stop ringing" },
+    { id: "problem_named", level: "yes", quote: "lose bookings when calls go unanswered" },
+    { id: "one_capability", level: "yes", quote: "Tempo lets patients book online at any hour" },
+    { id: "single_request", level: "yes", quote: "Would you be open to a short call next week?" },
+    { id: "low_commitment", level: "yes", quote: "a short call next week" },
+  ],
+});
+
+describe("Prospecting badges: the rules over the opening-message review", () => {
+  it.each<[string, Record<string, Level>, string[]]>([
+    ["trigger_named yes earns Found a Real Trigger", { trigger_named: "yes" }, ["pros_real_trigger"]],
+    ["trigger_named partly earns nothing", { trigger_named: "partly" }, []],
+    ["trigger_named no earns nothing", { trigger_named: "no", trigger_reason_now: "yes" }, []],
+    ["problem_first and problem_named yes earn Led with the Business Issue", { problem_first: "yes", problem_named: "yes" }, ["pros_business_issue_led"]],
+    ["problem_first partly earns nothing", { problem_first: "partly", problem_named: "yes" }, []],
+    ["problem_named no earns nothing", { problem_first: "yes", problem_named: "no" }, []],
+    ["problem_first alone earns nothing", { problem_first: "yes" }, []],
+    ["every check yes earns both", EVERY_CHECK_YES, ["pros_real_trigger", "pros_business_issue_led"]],
+  ])("%s", (_label, levels, expected) => {
+    expect(decideProspectingBadges(reviewWith(levels))).toEqual(expected);
+  });
+
+  it("a yes whose quote was not found in the message does not count", () => {
+    expect(decideProspectingBadges(reviewWith(EVERY_CHECK_YES, { voided: ["trigger_named", "problem_named"] }))).toEqual([]);
+  });
+
+  it("a pending review leaves the badges pending (null); a missing or malformed review earns none", () => {
+    expect(decideProspectingBadges(reviewWith(EVERY_CHECK_YES, { status: "pending" }))).toBeNull();
+    expect(decideProspectingBadges(undefined)).toEqual([]);
+    expect(decideProspectingBadges({ status: "graded", note: "No rows." })).toEqual([]);
+    expect(decideProspectingBadges({ status: "graded", rows: [{ checks: [{ id: "trigger_named", level: "yes", credit: "1" }] }] })).toEqual([]);
+  });
+
+  it("the three Build Your Agent badges keep their definitions but are never awarded", () => {
+    expect(PROSPECTING_BADGES.map((badge) => badge.id)).toEqual(expect.arrayContaining(AGENT_BADGE_IDS));
+    expect(TEMPO_PROSPECTING_SCORING.badgeRules.map((rule) => rule.badgeId)).toEqual(["pros_real_trigger", "pros_business_issue_led"]);
+    const earned = decideProspectingBadges(reviewWith(EVERY_CHECK_YES)) ?? [];
+    for (const id of AGENT_BADGE_IDS) {
+      expect(earned).not.toContain(id);
+    }
+  });
+
+  it("every rule names a defined badge, the opening-message review and checks of the opening rubric", () => {
+    const checkIds = new Set(
+      buildTempoOpeningRubric({ keyedTrigger: KEYED_TRIGGER, otherHiddenValues: [] }).rows.flatMap((row) => row.checks.map((check) => check.id))
+    );
+    for (const rule of TEMPO_PROSPECTING_SCORING.badgeRules) {
+      expect(PROSPECTING_BADGES.map((badge) => badge.id)).toContain(rule.badgeId);
+      expect(rule.review).toBe("openingMessageReview");
+      expect(rule.checks.length).toBeGreaterThan(0);
+      for (const id of rule.checks) {
+        expect(checkIds.has(id), id).toBe(true);
+      }
+    }
+  });
+
+  it("evaluateBadgeRules: a rule with no checks, or on a review that is not graded, is never earned", () => {
+    const yes = reviewWith({ a: "yes" });
+    expect(evaluateBadgeRules([{ badgeId: "b1", review: "r", checks: ["a"] }], { r: yes })).toEqual(["b1"]);
+    expect(evaluateBadgeRules([{ badgeId: "b1", review: "r", checks: [] }], { r: yes })).toEqual([]);
+    expect(evaluateBadgeRules([{ badgeId: "b1", review: "r", checks: ["a"] }], { r: { ...yes, status: "pending" } })).toEqual([]);
+  });
+});
+
+describe("complete-stage: Tempo Prospecting badges are decided in the same save", () => {
+  beforeEach(() => {
+    state.attempt = { id: "attempt-1", student_id: "student-1", ...TEMPO, stage_data: { icp: GRADED_ICP, targetSelection: TARGET_SELECTION } };
+  });
+
+  it("saves the earned badges as done with the score: no AI badge call, no badgesPending", async () => {
+    const res = await postComplete(prospectingBody());
+    expect(await res.json()).toEqual({ nextStage: "discovery", totalScore: 81 });
+    // OPENING_VERDICTS: trigger_named yes; problem_first only partly.
+    expect(upsertedRow()).toMatchObject({
+      stage: "prospecting",
+      score: 81,
+      badges_earned: ["pros_real_trigger"],
+      badges_status: "done",
+      badges_claimed_at: null,
+      badges_claim_id: null,
+    });
+    expect(detectTempoBadges).not.toHaveBeenCalled();
+    // Only the opening message's judge and note reach the model.
+    expect(state.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("a pending opening-message review leaves the badges pending, for grade-badges", async () => {
+    state.answers.openingJudge = new Error("timeout");
+    const res = await postComplete(prospectingBody());
+    expect(await res.json()).toEqual({ nextStage: "discovery", totalScore: 80, badgesPending: true });
+    expect(upsertedRow()).toMatchObject({ score: 80, badges_earned: [], badges_status: "pending", badges_claimed_at: null, badges_claim_id: null });
+    expect(detectTempoBadges).not.toHaveBeenCalled();
+  });
+
+  it("badges never alter stage_scores.score", async () => {
+    const rules = TEMPO_PROSPECTING_SCORING.badgeRules;
+    state.answers.openingJudge = EVERY_CHECK_YES_VERDICTS;
+    try {
+      await postComplete(prospectingBody());
+      const withBadges = upsertedRow();
+      state.queries = [];
+      TEMPO_PROSPECTING_SCORING.badgeRules = [];
+      await postComplete(prospectingBody());
+      const withoutBadges = upsertedRow();
+      expect(withBadges?.badges_earned).toEqual(["pros_real_trigger", "pros_business_issue_led"]);
+      expect(withoutBadges?.badges_earned).toEqual([]);
+      // (3 × 8 + 2 × 10 + 1 × 8) / 6 = 8.67 → 87 either way.
+      expect(withBadges?.score).toBe(87);
+      expect(withoutBadges?.score).toBe(87);
+    } finally {
+      TEMPO_PROSPECTING_SCORING.badgeRules = rules;
+    }
+  });
+});
+
+describe("grade-badges: Tempo Prospecting makes no AI badge call", () => {
+  const postGradeBadges = (): Promise<Response> =>
+    gradeBadges(
+      new Request("http://localhost/api/student/grade-badges", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ attemptId: "attempt-1", stage: "prospecting" }),
+      })
+    );
+
+  const badgeSave = (): Record<string, unknown> | undefined =>
+    state.queries.find((query) => query.table === "stage_scores" && query.op === "update" && query.values?.badges_status === "done")?.values;
+
+  const PENDING_REVIEW = { ...reviewWith({}, { status: "pending" }), mark: null, total: null, rows: [], flags: ["judge-failed"] };
+
+  /** A Tempo attempt whose Prospecting stage was saved with this opening-message review and a score of 80. */
+  const savedWith = (openingMessageReview: unknown): void => {
+    state.attempt = {
+      id: "attempt-1",
+      student_id: "student-1",
+      ...TEMPO,
+      total_score: 80,
+      stage_data: { icp: GRADED_ICP, targetSelection: TARGET_SELECTION, openingMessageReview },
+    };
+    state.savedScore = 80;
+    state.savedTranscript = JSON.stringify({ openingMessage: MESSAGE });
+  };
+
+  it("a graded review: the badges come from the rules, nothing is graded, and the score is left alone", async () => {
+    savedWith(reviewWith({ trigger_named: "yes", problem_first: "yes", problem_named: "yes" }));
+    const res = await postGradeBadges();
+    expect(await res.json()).toEqual({ status: "done", badges: ["pros_real_trigger", "pros_business_issue_led"] });
+    expect(state.create).not.toHaveBeenCalled();
+    expect(detectTempoBadges).not.toHaveBeenCalled();
+    expect(badgeSave()).toEqual({ badges_earned: ["pros_real_trigger", "pros_business_issue_led"], badges_status: "done" });
+    expect(state.queries.some((query) => query.table === "attempts" && query.op === "update")).toBe(false);
+  });
+
+  it("a pending review is graded once more from the saved submission; the score is recomputed and the total re-summed", async () => {
+    savedWith(PENDING_REVIEW);
+    const res = await postGradeBadges();
+    expect(await res.json()).toEqual({ status: "done", badges: ["pros_real_trigger"] });
+    expect(detectTempoBadges).not.toHaveBeenCalled();
+    expect(callsOf("openingJudge")).toHaveLength(1);
+    expect(textOf(callsOf("openingJudge")[0])).toContain(MESSAGE);
+    expect(callsOf("icpJudge")).toHaveLength(0);
+    const saved = savedStageData();
+    expect(saved.openingMessageReview).toMatchObject({ status: "graded", mark: OPENING_MARK });
+    expect(saved.prospectingScore).toMatchObject({ score: 81, missing: [] });
+    expect(badgeSave()).toEqual({ badges_earned: ["pros_real_trigger"], badges_status: "done", score: 81 });
+    expect(state.attempt.total_score).toBe(81);
+  });
+
+  it("a review still pending after its retry: no badges, status done, the same score", async () => {
+    savedWith(PENDING_REVIEW);
+    state.answers.openingJudge = new Error("timeout");
+    const res = await postGradeBadges();
+    expect(await res.json()).toEqual({ status: "done", badges: [] });
+    expect(callsOf("openingJudge")).toHaveLength(2);
+    expect(detectTempoBadges).not.toHaveBeenCalled();
+    expect(savedStageData().prospectingScore).toMatchObject({ score: 80, missing: ["openingMessage"] });
+    expect(badgeSave()).toEqual({ badges_earned: [], badges_status: "done", score: 80 });
   });
 });
