@@ -1,7 +1,10 @@
 /**
  * scoring-engine.test.ts
  * The generic scoring engine (lib/server/scoring/) with a mocked OpenAI client (no
- * network): the marks arithmetic, yes / partly / no credit, a voided quote, code checks,
+ * network): the real-attempt gate (a "no" scores 0 with the fixed note and no note call,
+ * "yes" or "partly" scores as before, too few words fails it in code with no model call,
+ * a reply without it is a judge failure, and a rubric must have one), the marks
+ * arithmetic, yes / partly / no credit, a voided quote, code checks,
  * row outcomes, weights that must add up to 100, a failed judge saved as "pending" (never
  * a 0), the note writer's input (no statement, weight, needed fact, level or mark), a
  * note with a forbidden term, a fake quote or check text replaced by the code-built note,
@@ -29,6 +32,7 @@ import {
   aiChecksOf,
   cleanSubmission,
   fieldValue,
+  GATE_CHECK_ID,
   validateRubric,
   type CheckLevel,
   type Rubric,
@@ -48,6 +52,7 @@ const RUBRIC: Rubric = {
   id: "bake-sale",
   version: "bake-sale-v1",
   context: "The submission is a short plan for a school bake sale.",
+  gate: { statement: "The submission is a genuine attempt at a bake sale plan, even if it is weak." },
   rows: [
     {
       id: "goal",
@@ -98,6 +103,7 @@ const RUBRIC: Rubric = {
     opening: "Thanks for the plan.",
     closing: "Next, pick a date.",
     pending: "Thanks for the plan. I will read it properly soon.",
+    notAnAttempt: "This isn't a plan yet; write one in your own words.",
   },
 };
 
@@ -112,8 +118,14 @@ const SUBMISSION: Submission = {
 const verdictMap = (entries: Array<[string, CheckLevel, string]>): Map<string, JudgeVerdict> =>
   new Map(entries.map(([id, level, quote]) => [id, { id, level, quote }]));
 
-const judgeReply = (entries: Array<[string, CheckLevel, string]>): string =>
-  JSON.stringify({ checks: entries.map(([id, level, quote]) => ({ id, level, quote })) });
+/** A judge reply: the gate's entry first (left out when gate is null), then the checks. */
+const judgeReply = (entries: Array<[string, CheckLevel, string]>, gate: CheckLevel | null = "yes"): string =>
+  JSON.stringify({
+    checks: [
+      ...(gate === null ? [] : [{ id: GATE_CHECK_ID, level: gate, quote: "" }]),
+      ...entries.map(([id, level, quote]) => ({ id, level, quote })),
+    ],
+  });
 
 type Completion = { choices: Array<{ message: { content: string } }> };
 
@@ -291,15 +303,25 @@ describe("the judge", () => {
     expect(request).not.toHaveProperty("max_tokens");
     expect(options).toEqual({ timeout: JUDGE_TIMEOUT_MS, maxRetries: 0 });
     expect(JUDGE_TIMEOUT_MS).toBe(20_000);
-    // Only the AI checks are judged; the code check never reaches the model.
+    // Only the gate and the AI checks are judged; the code check never reaches the model.
     const schema = JSON.stringify((request.response_format as { json_schema: unknown }).json_schema);
+    expect(schema).toContain(GATE_CHECK_ID);
     expect(schema).toContain("goal_named");
     expect(schema).not.toContain("plan_tables");
   });
 
-  it("a reply must cover every AI check exactly once with a valid level", () => {
+  it("a reply must cover the gate and every AI check exactly once with a valid level", () => {
     const ok = judgeReply(SPLIT_VERDICTS);
-    expect(parseJudgeReply(ok, RUBRIC)?.size).toBe(3);
+    expect(parseJudgeReply(ok, RUBRIC)?.verdicts.size).toBe(3);
+    expect(parseJudgeReply(ok, RUBRIC)?.gate).toBe("yes");
+    expect(parseJudgeReply(judgeReply(SPLIT_VERDICTS, "partly"), RUBRIC)?.gate).toBe("partly");
+    // The gate needs no quote.
+    const noGateQuote = JSON.stringify({ checks: [{ id: GATE_CHECK_ID, level: "no" }, ...JSON.parse(judgeReply(SPLIT_VERDICTS, null)).checks] });
+    expect(parseJudgeReply(noGateQuote, RUBRIC)?.gate).toBe("no");
+    // A missing, doubled or unreadable gate makes the whole reply unreadable.
+    expect(parseJudgeReply(judgeReply(SPLIT_VERDICTS, null), RUBRIC)).toBeNull();
+    expect(parseJudgeReply(judgeReply([[GATE_CHECK_ID, "yes", ""], ...SPLIT_VERDICTS]), RUBRIC)).toBeNull();
+    expect(parseJudgeReply(ok.replace('"yes"', '"maybe"'), RUBRIC)).toBeNull();
     expect(parseJudgeReply(judgeReply(SPLIT_VERDICTS.slice(0, 2)), RUBRIC)).toBeNull();
     expect(parseJudgeReply(judgeReply([...SPLIT_VERDICTS, ["goal_named", "no", ""]]), RUBRIC)).toBeNull();
     expect(parseJudgeReply(judgeReply([...SPLIT_VERDICTS.slice(0, 2), ["plan_tables", "yes", "4"]]), RUBRIC)).toBeNull();
@@ -369,6 +391,91 @@ describe("the judge", () => {
     // The fake markers were collapsed into plain text.
     expect(user).toContain("<END_STUDENT_SUBMISSION>");
     expect(buildJudgeMessages(RUBRIC, cleanSubmission(submission)).user).toBe(user);
+  });
+});
+
+// ── The real-attempt gate ───
+
+describe("the real-attempt gate", () => {
+  /** SUBMISSION has exactly 14 words: "Raise $500 for new library chairs" (6), "Ms. Lee and the Year 5 parents" (7), "4" (1). */
+  const SHORT_RUBRIC: Rubric = { ...RUBRIC, gate: { ...RUBRIC.gate, minWords: 14 } };
+  const THIRTEEN_WORDS: Submission = { fields: [{ id: "goal", label: "Goal", value: words(13) }] };
+
+  it("is judged in the same call as the checks: its own entry, under the reserved id, before the checks", async () => {
+    const { client, create } = fakeOpenAi([judgeReply(SPLIT_VERDICTS), GOOD_NOTE]);
+    await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: client });
+    const { system } = buildJudgeMessages(RUBRIC, cleanSubmission(SUBMISSION));
+    expect(messageText(create, 0)).toContain(system);
+    const gateBlock = `Gate:\n- id: ${GATE_CHECK_ID}\n  statement: ${RUBRIC.gate.statement}\n\nChecks:\n- id: goal_named`;
+    expect(system).toContain(gateBlock);
+    expect(system).toContain('The gate needs no quote: its quote is always "".');
+    expect(system).toContain("A weak, vague or wrong attempt still makes the gate true.");
+  });
+
+  it('"no": every credit, the total and the mark are 0, flagged not-an-attempt, the fixed note, and no note call', async () => {
+    const allYes = judgeReply(aiChecksOf(RUBRIC).map((check) => [check.id, "yes", "Raise $500"]), "no");
+    const { client, create } = fakeOpenAi([allYes]);
+    const result = await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: client });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ status: "graded", mark: 0, total: 0, flags: ["not-an-attempt"], note: RUBRIC.note.notAnAttempt });
+    expect(result.rows.map((row) => [row.id, row.credit, row.outcome])).toEqual([
+      ["goal", 0, "missing"],
+      ["plan", 0, "missing"],
+    ]);
+    // The code check (4 tables) is zeroed too.
+    expect(result.rows.flatMap((row) => row.checks.map((check) => check.credit))).toEqual([0, 0, 0, 0]);
+  });
+
+  it.each(["yes", "partly"] as const)('"%s" scores exactly as before, with a note call', async (gate) => {
+    const { client, create } = fakeOpenAi([judgeReply(SPLIT_VERDICTS, gate), GOOD_NOTE]);
+    const result = await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: client });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ status: "graded", total: 59.25, mark: 5.9, flags: [], note: GOOD_NOTE });
+    expect(result.rows).toEqual(scoreSubmission(RUBRIC, cleanSubmission(SUBMISSION), verdictMap(SPLIT_VERDICTS)).rows);
+  });
+
+  it("too few words fails the gate in code: 0 with the fixed note and no model call, even with no client", async () => {
+    const { client, create } = fakeOpenAi([judgeReply(SPLIT_VERDICTS), GOOD_NOTE]);
+    for (const openai of [client, null]) {
+      const result = await gradeSubmission({ rubric: SHORT_RUBRIC, submission: THIRTEEN_WORDS, openai });
+      expect(result).toMatchObject({ status: "graded", mark: 0, total: 0, flags: ["not-an-attempt"], note: RUBRIC.note.notAnAttempt });
+    }
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("at exactly the word minimum, the AI decides the gate as usual", async () => {
+    expect(countWords(cleanSubmission(SUBMISSION).fields.map((field) => field.value).join(" "))).toBe(14);
+    const { client, create } = fakeOpenAi([judgeReply(SPLIT_VERDICTS), GOOD_NOTE]);
+    const result = await gradeSubmission({ rubric: SHORT_RUBRIC, submission: SUBMISSION, openai: client });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ status: "graded", mark: 5.9 });
+  });
+
+  it("a reply without the gate is a judge failure: retried, then pending, never a pass or a 0", async () => {
+    const { client, create } = fakeOpenAi([judgeReply(SPLIT_VERDICTS, null), judgeReply(SPLIT_VERDICTS, null)]);
+    const result = await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: client });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ status: "pending", mark: null, total: null, rows: [], flags: [JUDGE_FAILED_FLAG], note: RUBRIC.note.pending });
+
+    const retried = fakeOpenAi([judgeReply(SPLIT_VERDICTS, null), judgeReply(SPLIT_VERDICTS), GOOD_NOTE]);
+    expect(await gradeSubmission({ rubric: RUBRIC, submission: SUBMISSION, openai: retried.client })).toMatchObject({ status: "graded", mark: 5.9 });
+  });
+
+  it("a rubric must have a gate (with a statement and a positive whole minWords) and a not-an-attempt note; no check may use the gate's id", async () => {
+    const withoutGate = { ...RUBRIC, gate: undefined } as unknown as Rubric;
+    expect(validateRubric(withoutGate)).toEqual(["missing gate"]);
+    expect(validateRubric({ ...RUBRIC, gate: { statement: "  " } })).toEqual(["missing gate"]);
+    expect(validateRubric({ ...RUBRIC, gate: { ...RUBRIC.gate, minWords: 0 } })).toEqual(["gate minWords must be a positive whole number"]);
+    expect(validateRubric({ ...RUBRIC, gate: { ...RUBRIC.gate, minWords: 2.5 } })).toEqual(["gate minWords must be a positive whole number"]);
+    expect(validateRubric({ ...RUBRIC, note: { ...RUBRIC.note, notAnAttempt: "" } })).toEqual(["missing note copy"]);
+    const reserved = {
+      ...RUBRIC,
+      rows: RUBRIC.rows.map((row, i) => (i === 0 ? { ...row, checks: [{ id: GATE_CHECK_ID, kind: "ai" as const, statement: "x" }, ...row.checks.slice(1)] } : row)),
+    };
+    expect(validateRubric(reserved)).toEqual([`check id ${GATE_CHECK_ID} is reserved for the gate`]);
+    const { client, create } = fakeOpenAi([]);
+    await expect(gradeSubmission({ rubric: withoutGate, submission: SUBMISSION, openai: client })).rejects.toThrow(/missing gate/);
+    expect(create).not.toHaveBeenCalled();
   });
 });
 
@@ -559,9 +666,13 @@ describe("Tempo's ICP rubric", () => {
     protectedTexts: statementsAndFacts,
   };
 
-  it("is well formed: tempo-icp-v2, weights 20 / 15 / 15 / 25 / 25", () => {
+  it("is well formed: tempo-icp-v3, a real-attempt gate with no word minimum, weights 20 / 15 / 15 / 25 / 25", () => {
     expect(validateRubric(TEMPO_ICP_RUBRIC)).toEqual([]);
-    expect(TEMPO_ICP_RUBRIC).toMatchObject({ id: "tempo-icp", version: "tempo-icp-v2" });
+    expect(TEMPO_ICP_RUBRIC).toMatchObject({ id: "tempo-icp", version: "tempo-icp-v3" });
+    expect(TEMPO_ICP_RUBRIC.gate).toEqual({
+      statement:
+        "The submission is a genuine attempt to describe which accounts a sales rep should target, written in real words, even if it is weak, vague or wrong.",
+    });
     expect(rows.map((row) => [row.id, row.topic, row.weight])).toEqual([
       ["industry", "Target industry", 20],
       ["decision_maker", "Decision-maker role", 15],
@@ -642,7 +753,17 @@ describe("Tempo's ICP rubric", () => {
     ]);
   });
 
-  it("every coaching sentence and the pending note are safe: no territory place and no check text", () => {
+  it("the walk-away fact on both disqualifier checks: no budget right now, or a small budget, is a soft reason", () => {
+    const disqualifierChecks = aiChecksOf(TEMPO_ICP_RUBRIC).filter((check) => check.id.startsWith("disqualifier_"));
+    expect(disqualifierChecks).toHaveLength(2);
+    for (const check of disqualifierChecks) {
+      expect(check.needs).toBe(
+        "A hard walk-away rule is a fact that stops the deal whatever the rep does. A soft preference, such as a small budget, slow replies or a dislike of change, is not one. Having no budget right now, or only a small budget, is a soft reason, not a hard walk-away rule."
+      );
+    }
+  });
+
+  it("every coaching sentence, the pending note and the not-an-attempt note are safe: no territory place and no check text", () => {
     for (const row of rows) {
       for (const sentence of Object.values(row.coaching)) {
         expect(findNoteProblems(sentence, noteRules), sentence).toEqual([]);
@@ -650,6 +771,8 @@ describe("Tempo's ICP rubric", () => {
       }
     }
     expect(findNoteProblems(TEMPO_ICP_RUBRIC.note.pending, noteRules)).toEqual([]);
+    expect(findNoteProblems(TEMPO_ICP_RUBRIC.note.notAnAttempt, noteRules)).toEqual([]);
+    expect(TEMPO_ICP_RUBRIC.note.notAnAttempt).not.toMatch(/\d/);
   });
 
   it("for every combination of outcomes, the code-built note covers at most one strength and two gaps (two strengths when all met), stays within 140 words and passes the note checks", () => {

@@ -1,7 +1,9 @@
 /**
  * rubric.ts — SERVER ONLY
  * The scoring engine's rubric shape and the check that a rubric is well formed. A rubric
- * is content, not logic: rows (weights adding up to 100), each with checks the AI judges
+ * is content, not logic: a real-attempt gate (a statement true of any genuine attempt at
+ * the task, however weak, with an optional minimum word count; a "no" scores the whole
+ * submission 0), then rows (weights adding up to 100), each with checks the AI judges
  * (a true-or-false statement about the submission, optionally with a fact the judge
  * needs) or code evaluates, plus coaching sentences safe to show a student. The engine
  * (lib/server/scoring/grade.ts) knows nothing about any simulation; each rubric lives in
@@ -51,6 +53,22 @@ export type CodeCheck = {
 
 export type Check = AiCheck | CodeCheck;
 
+// ── Gate ───
+
+/** The gate's id in the judge's reply; no check may use it. */
+export const GATE_CHECK_ID = "real_attempt";
+
+/**
+ * The real-attempt gate, judged in the same call as the checks. A "no" means the
+ * submission is not a real attempt at the task, and it scores 0 (marks.ts applyGate).
+ */
+export type RubricGate = {
+  /** True of any genuine attempt at the task, even a weak or wrong one; false only for junk or text that isn't an attempt. */
+  statement: string;
+  /** A submission with fewer words than this fails the gate in code, without asking the AI. */
+  minWords?: number;
+};
+
 // ── Rows ───
 
 /** How a row went, from the average credit of its checks (see outcomeFor in marks.ts). */
@@ -83,6 +101,8 @@ export type RubricNoteCopy = {
   closing: string;
   /** Saved when the judge fails: neutral, no verdicts. */
   pending: string;
+  /** Saved instead of a written note when the gate is "no": safe to show, asking for a real attempt. */
+  notAnAttempt: string;
 };
 
 // ── Rubric ───
@@ -95,6 +115,7 @@ export type Rubric = {
   version: string;
   /** What the submission is, for the judge only. */
   context: string;
+  gate: RubricGate;
   rows: readonly RubricRow[];
   /** Optional named bands over the total; the engine checks them but saves no band. */
   bands?: readonly RubricBand[];
@@ -112,15 +133,23 @@ export function aiChecksOf(rubric: Rubric): AiCheck[] {
 export const RUBRIC_TOTAL_WEIGHT = 100;
 
 /**
- * The problems with a rubric (empty when it is well formed): an id and version, at least
- * one row, unique row and check ids, positive weights adding up to 100, at least one
- * check per row, a statement on every AI check, every coaching sentence and note line
- * filled in, and bands between 0 and 100 with unique ids.
+ * The problems with a rubric (empty when it is well formed): an id and version, a gate
+ * with a statement (and a positive whole minWords when set), at least one row, unique row
+ * and check ids (none the gate's), positive weights adding up to 100, at least one check
+ * per row, a statement on every AI check, every coaching sentence and note line filled
+ * in, and bands between 0 and 100 with unique ids.
  */
 export function validateRubric(rubric: Rubric): string[] {
   const problems: string[] = [];
   if (!rubric.id.trim() || !rubric.version.trim()) {
     problems.push("missing id or version");
+  }
+  // Checked at run time too: a rubric built from data could leave the gate out.
+  const gate = rubric.gate as RubricGate | undefined;
+  if (!gate || typeof gate.statement !== "string" || !gate.statement.trim()) {
+    problems.push("missing gate");
+  } else if (gate.minWords !== undefined && !(Number.isInteger(gate.minWords) && gate.minWords > 0)) {
+    problems.push("gate minWords must be a positive whole number");
   }
   if (rubric.rows.length === 0) {
     problems.push("no rows");
@@ -144,6 +173,9 @@ export function validateRubric(rubric: Rubric): string[] {
       if (checkIds.has(check.id)) {
         problems.push(`duplicate check id ${check.id}`);
       }
+      if (check.id === GATE_CHECK_ID) {
+        problems.push(`check id ${check.id} is reserved for the gate`);
+      }
       checkIds.add(check.id);
       if (check.kind === "ai" && !check.statement.trim()) {
         problems.push(`check ${check.id}: empty statement`);
@@ -158,7 +190,7 @@ export function validateRubric(rubric: Rubric): string[] {
     problems.push(`weights add up to ${weightSum}, not ${RUBRIC_TOTAL_WEIGHT}`);
   }
   const { note } = rubric;
-  if (![note.writer, note.reader, note.subject, note.opening, note.closing, note.pending].every((line) => line.trim())) {
+  if (![note.writer, note.reader, note.subject, note.opening, note.closing, note.pending, note.notAnAttempt].every((line) => line?.trim())) {
     problems.push("missing note copy");
   }
   const bandIds = new Set<string>();
@@ -193,4 +225,9 @@ export function cleanSubmission(submission: Submission): Submission {
 /** A field's value by id ("" when absent). */
 export function fieldValue(submission: Submission, id: string): string {
   return submission.fields.find((field) => field.id === id)?.value ?? "";
+}
+
+/** The number of words in every field together (runs of whitespace split words). */
+export function countSubmissionWords(submission: Submission): number {
+  return submission.fields.reduce((sum, field) => sum + field.value.split(/\s+/).filter(Boolean).length, 0);
 }

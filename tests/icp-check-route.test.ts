@@ -103,6 +103,7 @@ const FIELDS = {
 
 const JUDGE_REPLY = JSON.stringify({
   checks: [
+    { id: "real_attempt", level: "yes", quote: "" },
     { id: "industry_vertical", level: "yes", quote: "dental and veterinary" },
     { id: "industry_multi_location", level: "yes", quote: "Multi-location" },
     { id: "industry_specific", level: "partly", quote: "dental and veterinary groups" },
@@ -169,7 +170,7 @@ describe("POST: graded once by the engine", () => {
     // 20 × 2.5/3 + 15 + 15 (3–10 is full credit) + 25 × 2.5/3 + 25 × 1/2 = 80.
     expect(icp).toMatchObject({
       rubricId: "tempo-icp",
-      rubricVersion: "tempo-icp-v2",
+      rubricVersion: "tempo-icp-v3",
       status: "graded",
       total: 80,
       mark: 8,

@@ -215,6 +215,7 @@ const MESSAGE =
 
 const OPENING_VERDICTS = JSON.stringify({
   checks: [
+    { id: "real_attempt", level: "yes", quote: "" },
     { id: "trigger_named", level: "yes", quote: "opening your eighth clinic last month" },
     { id: "trigger_reason_now", level: "yes", quote: "congratulations on opening your eighth clinic" },
     { id: "problem_first", level: "partly", quote: "the phones at the front desk never stop ringing" },
@@ -242,6 +243,7 @@ const ICP_FIELDS = {
 };
 const ICP_VERDICTS = JSON.stringify({
   checks: [
+    { id: "real_attempt", level: "yes", quote: "" },
     { id: "industry_vertical", level: "yes", quote: "dental and veterinary" },
     { id: "industry_multi_location", level: "yes", quote: "Multi-location" },
     { id: "industry_specific", level: "partly", quote: "dental and veterinary groups" },
@@ -441,10 +443,15 @@ describe("Tempo's opening-message rubric", () => {
   const facts = { keyedTrigger: KEYED_TRIGGER, otherHiddenValues: OTHER_HIDDEN };
   const rubric = buildTempoOpeningRubric(facts);
 
-  it("is well formed: tempo-opening-v1, weights 30 / 30 / 20 / 20, one code check", () => {
+  it("is well formed: tempo-opening-v2, a real-attempt gate of 15 words, weights 30 / 30 / 20 / 20, one code check", () => {
     expect(validateRubric(rubric)).toEqual([]);
     expect(validateRubric(buildTempoOpeningRubric({ keyedTrigger: null, otherHiddenValues: [] }))).toEqual([]);
-    expect(rubric).toMatchObject({ id: "tempo-opening-message", version: "tempo-opening-v1" });
+    expect(rubric).toMatchObject({ id: "tempo-opening-message", version: "tempo-opening-v2" });
+    expect(rubric.gate).toEqual({
+      statement:
+        "The submission is a genuine attempt at an outreach message to a prospect, written in real sentences, even if it is weak or pushy.",
+      minWords: 15,
+    });
     expect(rubric.rows.map((row) => [row.id, row.topic, row.weight])).toEqual([
       ["trigger", "Anchored on the trigger event", 30],
       ["buyer_problem", "Leads with the buyer's problem", 30],
@@ -492,7 +499,7 @@ describe("Tempo's opening-message rubric", () => {
     expect(bare.forbiddenTerms).toEqual([]);
   });
 
-  it("coaching sentences and the pending note are safe: no digits, no check text, no hidden value", () => {
+  it("coaching sentences, the pending note and the not-an-attempt note are safe: no digits, no check text, no hidden value", () => {
     const rules = {
       submission: { fields: [] },
       forbiddenTerms: rubric.forbiddenTerms,
@@ -505,6 +512,8 @@ describe("Tempo's opening-message rubric", () => {
       }
     }
     expect(findNoteProblems(rubric.note.pending, rules)).toEqual([]);
+    expect(findNoteProblems(rubric.note.notAnAttempt, rules)).toEqual([]);
+    expect(rubric.note.notAnAttempt).not.toMatch(/\d/);
     // Every combination of outcomes gives a code-built note within 140 words that passes the checks.
     const submission = cleanSubmission(buildTempoOpeningSubmission(MESSAGE));
     const outcomes: RowOutcome[] = ["met", "partial", "missing"];
@@ -611,7 +620,7 @@ describe("complete-stage: Tempo Prospecting is graded and scored on the server",
     });
     expect(saved.openingMessageReview).toMatchObject({
       rubricId: "tempo-opening-message",
-      rubricVersion: "tempo-opening-v1",
+      rubricVersion: "tempo-opening-v2",
       status: "graded",
       mark: OPENING_MARK,
       total: 82.5,
@@ -665,10 +674,10 @@ describe("complete-stage: Tempo Prospecting is graded and scored on the server",
     await postComplete(prospectingBody());
     expect(callsOf("icpJudge")).toHaveLength(1);
     const saved = savedStageData();
-    expect(saved.icp).toMatchObject({ rubricVersion: "tempo-icp-v2", status: "graded", mark: 8, note: GOOD_ICP_NOTE, feedbackSeen: true });
+    expect(saved.icp).toMatchObject({ rubricVersion: "tempo-icp-v3", status: "graded", mark: 8, note: GOOD_ICP_NOTE, feedbackSeen: true });
     expect(saved.prospectingScore).toMatchObject({ score: 81, parts: { icp: 8, openingMessage: OPENING_MARK, targetSelection: 8 }, missing: [] });
     // The stored transcript carries the re-graded ICP's note.
-    expect(JSON.parse(String(upsertedRow()?.transcript)).icp).toEqual({ rubricVersion: "tempo-icp-v2", status: "graded", note: GOOD_ICP_NOTE });
+    expect(JSON.parse(String(upsertedRow()?.transcript)).icp).toEqual({ rubricVersion: "tempo-icp-v3", status: "graded", note: GOOD_ICP_NOTE });
   });
 
   it("a part still pending after its retry is left out, the others re-weighted, and it is recorded as missing", async () => {
@@ -735,7 +744,7 @@ function reviewWith(
   });
   return {
     rubricId: "tempo-opening-message",
-    rubricVersion: "tempo-opening-v1",
+    rubricVersion: "tempo-opening-v2",
     status: options.status ?? "graded",
     mark: 5,
     total: 50,
@@ -762,6 +771,7 @@ const AGENT_BADGE_IDS = ["pros_guardrails", "pros_reusable_system", "pros_direct
 /** The opening judge marking every check yes, quoting MESSAGE. */
 const EVERY_CHECK_YES_VERDICTS = JSON.stringify({
   checks: [
+    { id: "real_attempt", level: "yes", quote: "" },
     { id: "trigger_named", level: "yes", quote: "opening your eighth clinic last month" },
     { id: "trigger_reason_now", level: "yes", quote: "congratulations on opening your eighth clinic" },
     { id: "problem_first", level: "yes", quote: "the phones at the front desk never stop ringing" },
@@ -788,6 +798,12 @@ describe("Prospecting badges: the rules over the opening-message review", () => 
 
   it("a yes whose quote was not found in the message does not count", () => {
     expect(decideProspectingBadges(reviewWith(EVERY_CHECK_YES, { voided: ["trigger_named", "problem_named"] }))).toEqual([]);
+  });
+
+  it("a not-an-attempt review earns no badge, even with every check yes at full credit", () => {
+    const gated = { ...reviewWith(EVERY_CHECK_YES), mark: 0, total: 0, flags: ["not-an-attempt"] };
+    expect(decideProspectingBadges(gated)).toEqual([]);
+    expect(evaluateBadgeRules(TEMPO_PROSPECTING_SCORING.badgeRules, { openingMessageReview: gated })).toEqual([]);
   });
 
   it("a pending review leaves the badges pending (null); a missing or malformed review earns none", () => {
@@ -848,6 +864,46 @@ describe("complete-stage: Tempo Prospecting badges are decided in the same save"
     expect(detectTempoBadges).not.toHaveBeenCalled();
     // Only the opening message's judge and note reach the model.
     expect(state.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("junk under 15 words (\"asdf qwer lorem ipsum\") fails the gate in code: 0 with the fixed note, no model call, no badges", async () => {
+    const res = await postComplete(prospectingBody({ transcript: JSON.stringify({ openingMessage: "asdf qwer lorem ipsum" }) }));
+    // (3 × 8 + 2 × 0 + 1 × 8) / 6 = 5.33 → 53.
+    expect(await res.json()).toEqual({ nextStage: "discovery", totalScore: 53 });
+    expect(state.create).not.toHaveBeenCalled();
+    const saved = savedStageData();
+    expect(saved.openingMessageReview).toMatchObject({
+      status: "graded",
+      mark: 0,
+      total: 0,
+      flags: ["not-an-attempt"],
+      note: buildTempoOpeningRubric({ keyedTrigger: null, otherHiddenValues: [] }).note.notAnAttempt,
+    });
+    expect(saved.prospectingScore).toMatchObject({ score: 53, parts: { icp: 8, openingMessage: 0, targetSelection: 8 }, missing: [] });
+    expect(upsertedRow()).toMatchObject({ score: 53, badges_earned: [], badges_status: "done" });
+  });
+
+  it("longer junk that the judge's gate calls no: 0 whatever the checks say, no note call, no badges", async () => {
+    const junk = Array.from({ length: 10 }, () => "lorem ipsum dolor").join(" ");
+    state.answers.openingJudge = JSON.stringify({
+      checks: [
+        { id: "real_attempt", level: "no", quote: "" },
+        { id: "trigger_named", level: "yes", quote: "lorem ipsum" },
+        { id: "trigger_reason_now", level: "no", quote: "" },
+        { id: "problem_first", level: "yes", quote: "lorem ipsum" },
+        { id: "problem_named", level: "yes", quote: "dolor" },
+        { id: "one_capability", level: "yes", quote: "ipsum dolor" },
+        { id: "single_request", level: "no", quote: "" },
+        { id: "low_commitment", level: "no", quote: "" },
+      ],
+    });
+    await postComplete(prospectingBody({ transcript: JSON.stringify({ openingMessage: junk }) }));
+    expect(callsOf("openingJudge")).toHaveLength(1);
+    expect(callsOf("openingNote")).toHaveLength(0);
+    const review = savedStageData().openingMessageReview as { mark: number; total: number; flags: string[]; rows: Array<{ credit: number; checks: Array<{ credit: number }> }> };
+    expect(review).toMatchObject({ mark: 0, total: 0, flags: ["not-an-attempt"] });
+    expect(review.rows.flatMap((row) => [row.credit, ...row.checks.map((check) => check.credit)]).every((credit) => credit === 0)).toBe(true);
+    expect(upsertedRow()).toMatchObject({ score: 53, badges_earned: [], badges_status: "done" });
   });
 
   it("a pending opening-message review leaves the badges pending, for grade-badges", async () => {

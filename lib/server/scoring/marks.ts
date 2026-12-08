@@ -8,7 +8,9 @@
  * is out of 100 and the mark is total / 10 to one decimal. Each row's outcome (met at an
  * average of 0.75 or more, partial at 0.25 or more, else missing) picks its coaching
  * sentence, and planNote picks what the manager note covers: at most one strength and the
- * two highest-weight rows that are not met, or two strengths when every row is met. Also
+ * two highest-weight rows that are not met, or two strengths when every row is met.
+ * applyGate zeroes a submission whose real-attempt gate is "no" (every credit, the total
+ * and the mark) and flags it "not-an-attempt"; "yes" or "partly" changes nothing. Also
  * the saved result record's shape, a stage score combined from several marks with their
  * weights (combineMarks), and a first-try outcome record (recordFirstOutcome). Used by
  * lib/server/scoring/grade.ts and lib/server/tempo-prospecting-grading.ts.
@@ -154,6 +156,35 @@ export function scoreSubmission(
   });
   const roundedTotal = roundTo2(total);
   return { total: roundedTotal, mark: Math.round(roundedTotal) / 10, rows, flags, quotesByRow };
+}
+
+// ── The real-attempt gate ───
+
+/** The saved flag when the gate is "no": the submission is not a real attempt and scores 0. */
+export const NOT_AN_ATTEMPT_FLAG = "not-an-attempt";
+
+/**
+ * The scored submission with the gate applied. "yes" or "partly" returns it unchanged.
+ * "no" gives every check (AI and code) a credit of 0, every row 0 marks and its outcome
+ * at 0, no quotes, a total and mark of 0, and adds the not-an-attempt flag. Each check's
+ * level is kept as the judge (or code) gave it.
+ */
+export function applyGate(scored: ScoredSubmission, gate: CheckLevel): ScoredSubmission {
+  if (gate !== "no") {
+    return scored;
+  }
+  return {
+    total: 0,
+    mark: 0,
+    rows: scored.rows.map((row) => ({
+      ...row,
+      credit: 0,
+      outcome: outcomeFor(0),
+      checks: row.checks.map((check) => ({ ...check, credit: 0 })),
+    })),
+    flags: [...scored.flags, NOT_AN_ATTEMPT_FLAG],
+    quotesByRow: Object.fromEntries(Object.keys(scored.quotesByRow).map((id) => [id, []])),
+  };
 }
 
 // ── What the note covers ───

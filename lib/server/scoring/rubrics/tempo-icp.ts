@@ -2,6 +2,7 @@
  * tempo-icp.ts — SERVER ONLY
  * Tempo's Ideal Customer Profile (ICP) rubric for the generic scoring engine
  * (lib/server/scoring/grade.ts), graded once by app/api/student/icp-check. Content only:
+ * a real-attempt gate (junk or a non-attempt scores 0; a weak or wrong ICP passes), then
  * five rows weighted 20 / 15 / 15 / 25 / 25, each with checks the AI judges (true-or-false
  * statements) or code evaluates (the size range), coaching sentences safe to show a
  * student, the manager-note copy and the territory places the note may never name.
@@ -72,15 +73,19 @@ const RESEARCH_FACT =
   "Research here means what a rep can find out about an account from the outside: its website and booking pages, job posts, reviews, news and how many locations it has.";
 
 const WALK_AWAY_FACT =
-  "A hard walk-away rule is a fact that stops the deal whatever the rep does. A soft preference, such as a small budget, slow replies or a dislike of change, is not one.";
+  "A hard walk-away rule is a fact that stops the deal whatever the rep does. A soft preference, such as a small budget, slow replies or a dislike of change, is not one. Having no budget right now, or only a small budget, is a soft reason, not a hard walk-away rule.";
 
 // ── Rubric ───
 
 export const TEMPO_ICP_RUBRIC: Rubric = {
   id: "tempo-icp",
-  version: "tempo-icp-v2",
+  version: "tempo-icp-v3",
   context:
     "The submission is a sales student's Ideal Customer Profile (ICP) for Tempo, scheduling software for appointment-based, multi-location service businesses. An ICP describes which accounts a sales rep should go after: the industry, the person to call, the account size, the signals to look for, and the rules for walking away.",
+  gate: {
+    statement:
+      "The submission is a genuine attempt to describe which accounts a sales rep should target, written in real words, even if it is weak, vague or wrong.",
+  },
   rows: [
     {
       id: "industry",
@@ -232,5 +237,7 @@ export const TEMPO_ICP_RUBRIC: Rubric = {
     closing: "Carry this into research: for every account, ask whether the pain is happening right now, not someday.",
     pending:
       "Thanks for putting real thought into this ICP. I couldn't get to a full review right now, so treat it as your working filter. As you research, check each account against every part of it, and notice where an account almost fits but not quite, because that is usually where your definition needs sharpening. Bring what you learn to our next check-in and we'll tighten it together.",
+    notAnAttempt:
+      "This doesn't read as a real attempt at an ICP yet, so there is nothing here I can coach you on; before you research, write out in your own words which accounts you would go after and why, and a rough first try is fine as long as it is really yours.",
   },
 };

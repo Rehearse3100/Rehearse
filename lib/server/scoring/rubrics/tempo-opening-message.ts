@@ -2,9 +2,11 @@
  * tempo-opening-message.ts — SERVER ONLY
  * Tempo's opening-message rubric for the generic scoring engine (lib/server/scoring/grade.ts),
  * graded when Prospecting is submitted (lib/server/tempo-prospecting-grading.ts, called
- * by app/api/student/complete-stage). Content only: four rows weighted 30 / 30 / 20 / 20,
- * each with checks the AI judges (true-or-false statements) or code evaluates (the
- * length), coaching sentences safe to show a student and the manager-note copy.
+ * by app/api/student/complete-stage). Content only: a real-attempt gate (junk, placeholder
+ * text or fewer than 15 words scores 0; a weak or pushy message passes), then four rows
+ * weighted 30 / 30 / 20 / 20, each with checks the AI judges (true-or-false statements)
+ * or code evaluates (the length), coaching sentences safe to show a student and the
+ * manager-note copy.
  * The rubric is built per submission by buildTempoOpeningRubric from the selected
  * account's facts, loaded on the server at grading time: the keyed trigger goes only into
  * the trigger check's needed fact (which the judge sees and the note writer never does),
@@ -36,6 +38,9 @@ export function buildTempoOpeningSubmission(message: string): Submission {
 /** The longest opening message that earns the length check (the wizard's own word count). */
 export const OPENING_MESSAGE_MAX_WORDS = 120;
 
+/** A message shorter than this fails the real-attempt gate in code, without asking the AI. */
+export const OPENING_MESSAGE_MIN_WORDS = 15;
+
 /** Full credit at 120 words or fewer, otherwise none. */
 function scoreLength(submission: Submission): CheckCredit {
   return countWords(fieldValue(submission, OPENING_MESSAGE_FIELD.id)) <= OPENING_MESSAGE_MAX_WORDS ? 1 : 0;
@@ -59,7 +64,7 @@ function triggerFact(keyedTrigger: string): string {
 // ── Rubric ───
 
 export const TEMPO_OPENING_RUBRIC_ID = "tempo-opening-message";
-export const TEMPO_OPENING_RUBRIC_VERSION = "tempo-opening-v1";
+export const TEMPO_OPENING_RUBRIC_VERSION = "tempo-opening-v2";
 
 /**
  * The opening-message rubric for one account. The keyed trigger reaches only the trigger
@@ -73,6 +78,11 @@ export function buildTempoOpeningRubric(facts: TempoOpeningFacts): Rubric {
     version: TEMPO_OPENING_RUBRIC_VERSION,
     context:
       "The submission is a sales student's opening outreach message (a short email or social message) to one contact at one prospect account, written after researching that account. The student sells Tempo, scheduling software for appointment-based, multi-location service businesses such as dental, veterinary or physical therapy groups. Tempo is the seller's product; the buyer is the prospect account.",
+    gate: {
+      statement:
+        "The submission is a genuine attempt at an outreach message to a prospect, written in real sentences, even if it is weak or pushy.",
+      minWords: OPENING_MESSAGE_MIN_WORDS,
+    },
     rows: [
       {
         id: "trigger",
@@ -170,6 +180,8 @@ export function buildTempoOpeningRubric(facts: TempoOpeningFacts): Rubric {
       closing: "Before you send a message like this, read it once as the buyer would and ask yourself whether you would reply.",
       pending:
         "Thanks for drafting your opening message. I couldn't get to a full read right now, so I will come back to it. In the meantime, read it once as the buyer would and ask yourself whether you would reply, then bring it to our next check-in.",
+      notAnAttempt:
+        "This doesn't read as a real opening message yet, so there is nothing here I can coach you on; write the message you would actually send this buyer, in full sentences, even if it is rough.",
     },
   };
 }
