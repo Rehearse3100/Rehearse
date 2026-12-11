@@ -3,7 +3,8 @@
  * ICP step — target verticals, size range, operational signals, and disqualifiers.
  * After Next, the wizard shows IcpManagerNoteModal over the form: the manager's
  * note on the ICP (graded once by /api/student/icp-check) in the hovering
- * manager-message window, with Continue to research.
+ * manager-message window, with Continue to research. When the ICP didn't read as a
+ * real attempt and may be sent again ("retry"), it shows IcpRetryNoteModal instead.
  */
 
 "use client";
@@ -287,5 +288,28 @@ export function IcpManagerNoteModal({
         </div>
       ) : null}
     </ManagerMessageModal>
+  );
+}
+
+/**
+ * The manager's note when the ICP didn't read as a real attempt and may be sent again
+ * ("retry"): the same hovering window with no Continue. Its button (or a click outside)
+ * closes it to the editable form, and Next sends the ICP again.
+ */
+export function IcpRetryNoteModal({
+  note,
+  onClose,
+}: {
+  note: string;
+  onClose: () => void;
+}): React.ReactElement {
+  return (
+    <ManagerMessageModal
+      context="ICP review"
+      message={note}
+      actionLabel="Edit your ICP"
+      onAction={onClose}
+      onDismiss={onClose}
+    />
   );
 }

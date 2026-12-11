@@ -238,6 +238,6 @@ export const TEMPO_ICP_RUBRIC: Rubric = {
     pending:
       "Thanks for putting real thought into this ICP. I couldn't get to a full review right now, so treat it as your working filter. As you research, check each account against every part of it, and notice where an account almost fits but not quite, because that is usually where your definition needs sharpening. Bring what you learn to our next check-in and we'll tighten it together.",
     notAnAttempt:
-      "This doesn't read as a real attempt at an ICP yet, so there is nothing here I can coach you on; before you research, write out in your own words which accounts you would go after and why, and a rough first try is fine as long as it is really yours.",
+      "This doesn't read as a real attempt at an ICP yet, so there is nothing here I can coach you on; a real ICP says in your own words which accounts you would go after and why, and a rough first try is fine as long as it is really yours.",
   },
 };

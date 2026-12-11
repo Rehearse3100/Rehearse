@@ -4,12 +4,13 @@
  * Next on Select Target Lead saves the picked lead and then advances in the same
  * click, using the hook object from the render before the save. Advancing must
  * build on the latest state, or it writes back the old copy and erases the lead.
- * Also: Submit sends no score or feedback (the server scores Tempo Prospecting).
+ * Also: Submit sends no score or feedback (the server scores Tempo Prospecting), and
+ * on a "retry" ICP review Next sends the ICP again instead of Continue.
  * React's hooks are replaced by a minimal synchronous stand-in so the hook can run
  * in node exactly as one component render would; fetch is mocked (no network).
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useProspectingWizard } from "@/hooks/useProspectingWizard";
 import {
   advanceWizardStep,
@@ -51,6 +52,12 @@ const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promis
 function renderOnce(initial: ProspectingWizardState): ReturnType<typeof useProspectingWizard> {
   hooks.index = 0;
   hooks.values = [initial];
+  return useProspectingWizard({ attemptId: "attempt-1" });
+}
+
+/** Renders the hook again, keeping every state slot (the next render of the same component). */
+function rerender(): ReturnType<typeof useProspectingWizard> {
+  hooks.index = 0;
   return useProspectingWizard({ attemptId: "attempt-1" });
 }
 
@@ -123,6 +130,54 @@ describe("Submit", () => {
     expect(Object.keys(body).sort()).toEqual(["attemptId", "stage", "transcript"]);
     expect(body).toMatchObject({ attemptId: "attempt-1", stage: "prospecting" });
     expect(JSON.parse(String(body.transcript))).toMatchObject({ openingMessage: done.openingMessage });
+  });
+});
+
+describe("ICP step on a \"retry\" review", () => {
+  const icpReviews: unknown[] = [];
+  const icpCalls = (method: string): number =>
+    fetchMock.mock.calls.filter(([url, init]) => String(url) === "/api/student/icp-check" && init?.method === method).length;
+
+  beforeEach(() => {
+    icpReviews.length = 0;
+    fetchMock.mockImplementation(async (input, init) => {
+      const body = String(input) === "/api/student/icp-check" && init?.method === "POST" ? icpReviews.shift() : {};
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
+  });
+
+  afterEach(() => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
+  });
+
+  it("Next sends the edited ICP again (no Continue); once graded, Next continues as before", async () => {
+    icpReviews.push({ status: "retry", note: "Not a real attempt yet." }, { status: "graded", note: "Good filter." });
+    await renderOnce({ ...READY_TO_PICK, currentStepId: "icp" }).advanceFromIcp();
+    let wizard = rerender();
+    expect(wizard.icpNote).toEqual({ status: "retry", note: "Not a real attempt yet." });
+    expect(wizard.isIcpRetryNoteClosed).toBe(false);
+
+    // Continue does nothing on "retry"; closing the note leaves the student on the form.
+    await wizard.continueFromIcpNote();
+    wizard.closeIcpRetryNote();
+    wizard = rerender();
+    expect(wizard.isIcpRetryNoteClosed).toBe(true);
+    expect(icpCalls("PATCH")).toBe(0);
+
+    // Next sends the ICP again (the old code marked the note seen and moved on).
+    await wizard.advanceFromIcp();
+    wizard = rerender();
+    expect(icpCalls("POST")).toBe(2);
+    expect(icpCalls("PATCH")).toBe(0);
+    expect(wizardState().currentStepId).toBe("icp");
+    expect(wizard.icpNote).toEqual({ status: "graded", note: "Good filter." });
+    expect(wizard.isIcpRetryNoteClosed).toBe(false);
+
+    // Graded: Next works like Continue, as before.
+    await wizard.advanceFromIcp();
+    expect(icpCalls("POST")).toBe(2);
+    expect(icpCalls("PATCH")).toBe(1);
+    expect(wizardState().currentStepId).toBe("research");
   });
 });
 

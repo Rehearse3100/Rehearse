@@ -4,9 +4,12 @@
  * Research step uses company-directory scoped chats (per-company history).
  * ICP review: Next on the ICP step sends the ICP to /api/student/icp-check
  * (graded once) and the manager's note shows until Continue marks it seen; once
- * Continue is clicked, Next simply moves on. The responses carry only the note and
- * its status, so this hook tracks the Continue click itself. The note is loaded with
- * the draft on resume (and shows again if the student is still on the ICP step).
+ * Continue is clicked, Next simply moves on. When the status is "retry" (the ICP
+ * didn't read as a real attempt and may be sent again) there is no Continue: the note
+ * can be closed, the fields stay editable and Next sends the ICP again. The responses
+ * carry only the note and its status, so this hook tracks the Continue click itself.
+ * The note is loaded with the draft on resume (and shows again if the student is still
+ * on the ICP step).
  */
 
 "use client";
@@ -79,14 +82,18 @@ type UseProspectingWizardResult = {
   icpNote: IcpNoteView | null;
   /** True once Continue was clicked on the note in this visit. */
   isIcpNoteSeen: boolean;
+  /** True once a "retry" note was closed to edit the ICP (until the next review). */
+  isIcpRetryNoteClosed: boolean;
   isReviewingIcp: boolean;
   isContinuingIcp: boolean;
   /** Shown when the review request itself fails (the student can try again). */
   icpReviewError: string;
-  /** Next on the ICP step: review it (once), continue past a shown note, or move on. */
+  /** Next on the ICP step: review it (once, or again on "retry"), continue past a shown note, or move on. */
   advanceFromIcp: () => Promise<void>;
-  /** Continue to research: marks the note seen and moves to the research step. */
+  /** Continue to research: marks the note seen and moves to the research step (not on "retry"). */
   continueFromIcpNote: () => Promise<void>;
+  /** Closes a "retry" note so the student can edit the ICP. */
+  closeIcpRetryNote: () => void;
 };
 
 const ICP_REVIEW_ERROR = "Could not review your ICP right now. Try again.";
@@ -106,6 +113,7 @@ export function useProspectingWizard({
   const [chatInput, setChatInput] = useState("");
   const [icpNote, setIcpNote] = useState<IcpNoteView | null>(null);
   const [isIcpNoteSeen, setIsIcpNoteSeen] = useState(false);
+  const [isIcpRetryNoteClosed, setIsIcpRetryNoteClosed] = useState(false);
   const [isReviewingIcp, setIsReviewingIcp] = useState(false);
   const [isContinuingIcp, setIsContinuingIcp] = useState(false);
   const [icpReviewError, setIcpReviewError] = useState("");
@@ -350,6 +358,10 @@ export function useProspectingWizard({
   );
 
   const continueFromIcpNote = useCallback(async (): Promise<void> => {
+    // No Continue on "retry": the server refuses it until the ICP is sent again.
+    if (icpNote?.status === "retry") {
+      return;
+    }
     setIsContinuingIcp(true);
     try {
       await fetch("/api/student/icp-check", {
@@ -366,18 +378,24 @@ export function useProspectingWizard({
     } finally {
       setIsContinuingIcp(false);
     }
-  }, [attemptId, handleStepAdvance]);
+  }, [attemptId, handleStepAdvance, icpNote]);
+
+  const closeIcpRetryNote = useCallback((): void => {
+    setIsIcpRetryNoteClosed(true);
+  }, []);
 
   const advanceFromIcp = useCallback(async (): Promise<void> => {
     if (isReviewingIcp || isContinuingIcp) {
       return;
     }
-    // Seen: move on as before. Showing: Next works like Continue. Never re-graded.
-    if (icpNote && isIcpNoteSeen) {
+    // Seen: move on as before. Showing: Next works like Continue. Never re-graded,
+    // except on "retry", where Next sends the edited ICP again.
+    const isRetry = icpNote?.status === "retry";
+    if (icpNote && !isRetry && isIcpNoteSeen) {
       await handleStepAdvance("research");
       return;
     }
-    if (icpNote) {
+    if (icpNote && !isRetry) {
       await continueFromIcpNote();
       return;
     }
@@ -406,6 +424,8 @@ export function useProspectingWizard({
         throw new Error("ICP review failed");
       }
       setIcpNote(view);
+      // A new "retry" note shows again until it is closed.
+      setIsIcpRetryNoteClosed(false);
     } catch {
       setIcpReviewError(ICP_REVIEW_ERROR);
     } finally {
@@ -597,10 +617,12 @@ export function useProspectingWizard({
     completeOnboarding,
     icpNote,
     isIcpNoteSeen,
+    isIcpRetryNoteClosed,
     isReviewingIcp,
     isContinuingIcp,
     icpReviewError,
     advanceFromIcp,
     continueFromIcpNote,
+    closeIcpRetryNote,
   };
 }

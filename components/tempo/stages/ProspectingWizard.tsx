@@ -3,8 +3,10 @@
  * Stage 1 of the Tempo simulation — 6-step prospecting wizard (Welcome Briefing →
  * ICP → Data Room → Select Lead → Opening Message → Build Your Agent) with handoff.
  * Next on the ICP step reviews the ICP (once) and shows the manager's note in the
- * hovering manager-message window over the form until Continue to research. Once
- * past the ICP step there is no going back to it.
+ * hovering manager-message window over the form until Continue to research. On a
+ * "retry" review (not a real attempt yet) the window has no Continue: it closes to the
+ * editable form and Next sends the ICP again. Once past the ICP step there is no going
+ * back to it.
  * Only rendered for Tempo in the Rehearse Essentials default class.
  */
 
@@ -18,7 +20,7 @@ import { TempoStageForwardNav } from "@/components/tempo/TempoStageForwardNav";
 import { TempoTestBypassBanner } from "@/components/tempo/TempoTestBypassBanner";
 import { TempoWizardTopBar } from "@/components/tempo/TempoWizardTopBar";
 import { MaterialIcon } from "@/components/ui/MaterialIcon";
-import { IcpManagerNoteModal } from "@/components/tempo/stages/ProspectingIcpStep";
+import { IcpManagerNoteModal, IcpRetryNoteModal } from "@/components/tempo/stages/ProspectingIcpStep";
 import { ProspectingStepPanels } from "@/components/tempo/stages/ProspectingStepPanels";
 import type { ProspectingLeadSelectionHandle } from "@/components/tempo/stages/ProspectingLeadSelectionStep";
 import { useProspectingWizard } from "@/hooks/useProspectingWizard";
@@ -110,8 +112,13 @@ export function ProspectingWizard({
     testBypass || Boolean(pickedLeadId ?? state.selectedLeadId);
   // Submit needs every step's gate, not only the agent box: name the step still missing.
   const submitBlockedBy = !upcomingStepId && !testBypass ? firstIncompleteProspectingStep(state) : null;
-  // The manager's note pops up over the ICP form until Continue to research marks it seen.
-  const isIcpNoteShowing = currentStepId === "icp" && wizard.icpNote !== null && !wizard.isIcpNoteSeen;
+  // The manager's note pops up over the ICP form until Continue to research marks it seen;
+  // a "retry" note until it is closed to edit the ICP.
+  const isIcpRetry = wizard.icpNote?.status === "retry";
+  const isIcpNoteShowing =
+    currentStepId === "icp" &&
+    wizard.icpNote !== null &&
+    (isIcpRetry ? !wizard.isIcpRetryNoteClosed : !wizard.isIcpNoteSeen);
   const forwardDisabled = upcomingStepId
     ? currentStepId === "select_lead"
       ? !selectLeadCanProceed || isConfirmingLead
@@ -429,11 +436,15 @@ export function ProspectingWizard({
       )}
 
       {isIcpNoteShowing && wizard.icpNote ? (
-        <IcpManagerNoteModal
-          note={wizard.icpNote.note}
-          onContinue={() => void wizard.continueFromIcpNote()}
-          isContinuing={wizard.isContinuingIcp}
-        />
+        isIcpRetry ? (
+          <IcpRetryNoteModal note={wizard.icpNote.note} onClose={wizard.closeIcpRetryNote} />
+        ) : (
+          <IcpManagerNoteModal
+            note={wizard.icpNote.note}
+            onContinue={() => void wizard.continueFromIcpNote()}
+            isContinuing={wizard.isContinuingIcp}
+          />
+        )
       ) : null}
 
       {postSubmitHandoff === "discovery" && discoveryHandoffMessage && (

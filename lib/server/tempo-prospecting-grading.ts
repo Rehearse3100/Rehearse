@@ -2,7 +2,10 @@
  * tempo-prospecting-grading.ts — SERVER ONLY
  * Tempo Prospecting grading on the generic scoring engine (lib/server/scoring/grade.ts):
  * - the ICP, graded by app/api/student/icp-check and once more at submit if it is still
- *   "pending" (gradeTempoIcp, readIcpFields);
+ *   "pending" (gradeTempoIcp, readIcpFields); a not-an-attempt ICP may be edited and sent
+ *   to icp-check again up to the config's icpRetries times, counted on the saved record
+ *   (countIcpNotAnAttempts, isIcpRetryAllowed), and icp-check tells the browser "retry"
+ *   meanwhile (readIcpReviewView);
  * - the opening message, graded at submit with the selected account's server-only facts
  *   from crm_prospect_directory (loadSelectedAccountFacts): the keyed trigger goes only
  *   into the trigger check's needed fact, and the hidden-field values only into the
@@ -26,7 +29,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import OpenAI from "openai";
 import { evaluateBadgeRules } from "@/lib/server/scoring/badges";
 import { gradeSubmission } from "@/lib/server/scoring/grade";
-import { combineMarks, type ScoreResult } from "@/lib/server/scoring/marks";
+import { combineMarks, NOT_AN_ATTEMPT_FLAG, type ScoreResult } from "@/lib/server/scoring/marks";
 import { buildTempoIcpSubmission, TEMPO_ICP_RUBRIC } from "@/lib/server/scoring/rubrics/tempo-icp";
 import {
   buildTempoOpeningRubric,
@@ -34,6 +37,7 @@ import {
   type TempoOpeningFacts,
 } from "@/lib/server/scoring/rubrics/tempo-opening-message";
 import { TEMPO_PROSPECTING_SCORING, type ProspectingScorePart } from "@/lib/server/scoring/rubrics/tempo-prospecting";
+import { readIcpNoteView, type IcpNoteView } from "@/lib/icp-note";
 import { isCloseMatch, similarity } from "@/lib/string-similarity";
 import type { ProspectingBadgeId } from "@/lib/tempo-badges";
 import {
@@ -70,8 +74,12 @@ type IcpFormKey = (typeof ICP_FORM_FIELD_KEYS)[number];
 
 export type IcpFormFields = Pick<ProspectingWizardState, IcpFormKey>;
 
-/** attempts.stage_data.icp: the engine's result record plus whether the student clicked Continue. */
-export type SavedIcpReview = ScoreResult & { feedbackSeen: boolean };
+/**
+ * attempts.stage_data.icp: the engine's result record plus whether the student clicked
+ * Continue and, on records icp-check saves, how many not-an-attempt results the ICP has
+ * had so far (this one included).
+ */
+export type SavedIcpReview = ScoreResult & { feedbackSeen: boolean; notAnAttemptCount?: number };
 
 /** The longest text accepted for any ICP field (the form caps at 500). */
 const MAX_ICP_FIELD_CHARS = 500;
@@ -141,6 +149,60 @@ export async function gradeTempoIcp(input: {
     extraForbiddenTerms: await loadDirectoryCompanyNames(input.supabase, input.simulationId),
   });
   return { ...result, feedbackSeen: input.feedbackSeen };
+}
+
+// ── ICP retry ───
+
+/** True when a saved review's real-attempt gate was "no". */
+function isNotAnAttempt(raw: unknown): boolean {
+  return isRecord(raw) && Array.isArray(raw.flags) && raw.flags.includes(NOT_AN_ATTEMPT_FLAG);
+}
+
+/**
+ * How many not-an-attempt results a saved ICP record counts: its notAnAttemptCount, or for
+ * a record saved without one, 1 when it is a not-an-attempt result and 0 otherwise.
+ */
+function readNotAnAttemptCount(raw: unknown): number {
+  const count = isRecord(raw) ? raw.notAnAttemptCount : undefined;
+  if (typeof count === "number" && Number.isInteger(count) && count >= 0) {
+    return count;
+  }
+  return isNotAnAttempt(raw) ? 1 : 0;
+}
+
+/**
+ * The record to save for a fresh ICP grade: notAnAttemptCount carried over from the saved
+ * record it replaces, plus one when this result is not an attempt too.
+ */
+export function countIcpNotAnAttempts(graded: SavedIcpReview, previous: unknown): SavedIcpReview {
+  return { ...graded, notAnAttemptCount: readNotAnAttemptCount(previous) + (isNotAnAttempt(graded) ? 1 : 0) };
+}
+
+/**
+ * True when the saved ICP may be edited and sent again: a graded not-an-attempt result the
+ * student hasn't continued past, and no more than the config's icpRetries such results so
+ * far. The next one after that is final, as is any real result, weak or not.
+ */
+export function isIcpRetryAllowed(raw: unknown): boolean {
+  return (
+    isRecord(raw) &&
+    raw.status === "graded" &&
+    isNotAnAttempt(raw) &&
+    raw.feedbackSeen !== true &&
+    readNotAnAttemptCount(raw) <= TEMPO_PROSPECTING_SCORING.icpRetries
+  );
+}
+
+/**
+ * The ICP note and status for the browser from the saved record: "retry" while
+ * isIcpRetryAllowed, otherwise the saved status; null when nothing readable is saved.
+ */
+export function readIcpReviewView(raw: unknown): IcpNoteView | null {
+  const view = readIcpNoteView(raw);
+  if (!view) {
+    return null;
+  }
+  return { status: isIcpRetryAllowed(raw) ? "retry" : view.status, note: view.note };
 }
 
 // ── Opening message ───

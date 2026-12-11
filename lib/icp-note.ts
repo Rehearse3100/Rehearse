@@ -1,15 +1,18 @@
 /**
  * icp-note.ts
  * The only part of the Prospecting ICP review that browser code may see: the manager's
- * note and its status ("graded", or "pending" while the review couldn't run). Client
- * safe: no rubric, mark, rows or flags (those stay in attempts.stage_data.icp, written by
- * app/api/student/icp-check with lib/server/scoring/). readIcpNoteView reads the saved
- * record or an API response; isIcpNoteSeen reads whether the student clicked Continue on
- * the note (feedbackSeen, kept on the saved record for the server's ICP-step checks).
+ * note and its status ("graded"; "pending" while the review couldn't run; "retry" when
+ * the ICP didn't read as a real attempt and may be edited and sent again). Client safe:
+ * no rubric, mark, rows, flags or retry count (those stay in attempts.stage_data.icp,
+ * written by app/api/student/icp-check with lib/server/scoring/). The server decides
+ * "retry" (lib/server/tempo-prospecting-grading.ts) and only ever sends it in a response;
+ * the saved record itself is "graded". readIcpNoteView reads the saved record or an API
+ * response; isIcpNoteSeen reads whether the student clicked Continue on the note
+ * (feedbackSeen, kept on the saved record for the server's ICP-step checks).
  * Both also read records saved before tempo-icp-v2 so existing attempts keep working.
  */
 
-export type IcpReviewStatus = "graded" | "pending";
+export type IcpReviewStatus = "graded" | "pending" | "retry";
 
 /** What the browser receives about the ICP review. */
 export type IcpNoteView = { status: IcpReviewStatus; note: string };
@@ -27,7 +30,7 @@ export function readIcpNoteView(raw: unknown): IcpNoteView | null {
   if (!isRecord(raw)) {
     return null;
   }
-  if ((raw.status === "graded" || raw.status === "pending") && typeof raw.note === "string") {
+  if ((raw.status === "graded" || raw.status === "pending" || raw.status === "retry") && typeof raw.note === "string") {
     return { status: raw.status, note: raw.note };
   }
   // Saved before tempo-icp-v2.
