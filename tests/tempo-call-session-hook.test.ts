@@ -172,7 +172,7 @@ afterEach(async () => {
 describe("useTempoCallSession", () => {
   it("sets up the voice hook with the persona key and connects on the lobby's stream", async () => {
     const call = await connect();
-    expect(voiceHook.config).toMatchObject({ persona: "tempo_discovery", attemptId: "attempt-1", anamStage: "discovery" });
+    expect(voiceHook.config).toMatchObject({ persona: "tempo_discovery", attemptId: "attempt-1", sessionStage: "discovery" });
     expect(voiceHook.voice?.startCall).toHaveBeenCalledWith(AUDIO_STREAM);
     expect(options.onActive).toHaveBeenCalledTimes(1);
     expect(call.shell.connected).toBe(true);

@@ -81,7 +81,7 @@ export function AvatarCallStage({
     openingGreeting,
     isMutedRef: videoCall.isMutedRef,
     attemptId,
-    anamStage: scoreStage,
+    sessionStage: scoreStage,
   });
 
   const voiceRef = useRef(voice);

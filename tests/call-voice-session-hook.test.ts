@@ -22,6 +22,12 @@
  * The lost connection: Anam's connection closing (online: the call ends at once; offline:
  * once back online), the browser offline for 5 minutes ("connection_lost"), and back online
  * in time (the call carries on).
+ * The recorded event sequences (the last two blocks) drive the hook with Anam's history as
+ * its SDK keeps it (one array, added to and updated in place) and its speech and
+ * interruption events in order: the persona ending normally, its end of speech with the
+ * student's words still last, an interruption, a talk() still in flight, no event at all,
+ * and the same on the legacy path, with the texts the student sees and the calls the Avatar
+ * gets. They were written before the call I/O layer went under the hook and pin its behaviour.
  * React's hooks are replaced by a small synchronous stand-in (state, refs and effects
  * kept by call order, like one mounted component); the Avatar module, the Anam SDK's
  * MessageRole, fetch, navigator.onLine and the window's event listeners are mocked; timers
@@ -80,10 +86,15 @@ vi.mock("react", async (importOriginal) => {
 
 // ── Avatar, SDK and fetch mocks ───
 
-const avatarModule = vi.hoisted(() => ({ callbacks: {} as AvatarVoiceCallbacks, sessionConfigs: [] as unknown[] }));
+const avatarModule = vi.hoisted(() => ({
+  callbacks: {} as AvatarVoiceCallbacks,
+  sessionConfigs: [] as unknown[],
+  /** The Avatar's last start error (getAvatarInitError), or null. */
+  initError: null as string | null,
+}));
 
 vi.mock("@/components/Avatar", () => ({
-  getAvatarInitError: (): null => null,
+  getAvatarInitError: (): string | null => avatarModule.initError,
   setAvatarSessionConfig: (sessionConfig: unknown): void => {
     avatarModule.sessionConfigs.push(sessionConfig);
   },
@@ -172,7 +183,7 @@ const personaFinished = (text = "(spoken)"): Promise<void> => historyEndsWith("p
 /** Starts a Dana call: the start turn answers `opening`; the effects then see isActive. */
 async function startDanaCall(opening = "Hi, this is Dana."): Promise<{ avatar: Record<string, ReturnType<typeof vi.fn>>; onCallEnd: ReturnType<typeof vi.fn> }> {
   const onCallEnd = vi.fn();
-  config = { persona: "tempo_discovery", attemptId: "attempt-1", anamStage: "discovery", isMutedRef: { current: false }, onCallEnd };
+  config = { persona: "tempo_discovery", attemptId: "attempt-1", sessionStage: "discovery", isMutedRef: { current: false }, onCallEnd };
   const voice = render();
   const avatar = fakeAvatar();
   (voice.avatarRef as { current: unknown }).current = avatar;
@@ -212,6 +223,7 @@ beforeEach(() => {
   hooks.cleanups = [];
   avatarModule.callbacks = {};
   avatarModule.sessionConfigs = [];
+  avatarModule.initError = null;
   messageCount = 0;
 });
 
@@ -655,7 +667,7 @@ describe("Dana / Dr. Kim: the shared call brain", () => {
   });
 
   it("the Anam session config is set at render (trimmed attempt id, the stage), and nowhere else", async () => {
-    config = { persona: "tempo_objections", attemptId: " attempt-7 ", anamStage: "objections", isMutedRef: { current: false } };
+    config = { persona: "tempo_objections", attemptId: " attempt-7 ", sessionStage: "objections", isMutedRef: { current: false } };
     const voice = render();
     expect(avatarModule.sessionConfigs).toEqual([{ attemptId: "attempt-7", stage: "objections" }]);
     (voice.avatarRef as { current: unknown }).current = fakeAvatar();
@@ -1063,8 +1075,49 @@ describe("Dana / Dr. Kim: the shared call brain", () => {
     expect(onCallEnd).toHaveBeenCalledWith("time_up");
   });
 
+  // ── The call I/O layer ───
+
+  it("an error thrown while a reply's end of speech is handled is logged, not left unhandled", async () => {
+    const { onCallEnd } = await startDanaCall();
+    await openingSpoken();
+    onCallEnd.mockImplementation(() => {
+      throw new Error("save failed");
+    });
+    replies.push({ reply: "Thanks, bye now.", endCall: true, endReason: "goodbye", label: "goodbye" });
+    await studentSaid("That's all from me, bye.");
+    await personaFinished("Thanks, bye now.");
+    expect(onCallEnd).toHaveBeenCalledWith("goodbye");
+    const logged = vi.mocked(console.error).mock.calls.map(([error]) => (error instanceof Error ? error.message : String(error)));
+    expect(logged).toContain("save failed");
+  });
+
+  it("a reply still waiting for the avatar to be ready isn't finished by an earlier reply's end of speech", async () => {
+    const { avatar } = await startDanaCall();
+    // No end of speech for the opening: its estimate finishes it at the 3.75 s tick, with its talk still in flight.
+    await vi.advanceTimersByTimeAsync(4_000);
+    let avatarReady: (isReady: boolean) => void = () => undefined;
+    avatar.isReady.mockReturnValueOnce(false);
+    avatar.waitUntilReady.mockImplementationOnce(() => new Promise<boolean>((resolve) => (avatarReady = resolve)));
+    await studentSaid("Thanks for having me.");
+    expect(sent()).toHaveLength(2);
+    expect(avatar.talk).toHaveBeenCalledTimes(1);
+
+    // The opening's end of speech arrives while "Mm-hm." waits to go out: "Mm-hm." isn't finished by it.
+    await vi.advanceTimersByTimeAsync(100);
+    await personaFinished("Hi, this is Dana.");
+    expect(render().statusText).toBe("Thinking...");
+
+    avatarReady(true);
+    await flush();
+    expect(avatar.talk).toHaveBeenLastCalledWith("Mm-hm.");
+    expect(callLines()[callLines().length - 1]).toBe("[call] talk() sent: fallback 3000 ms, 1 talks in flight");
+    expect(render().statusText).toBe("Thinking...");
+    await personaFinished("Mm-hm.");
+    expect(render().statusText).toBe("Your turn — speak when ready.");
+  });
+
   it("a start turn that fails: the call doesn't start and the avatar session is closed", async () => {
-    config = { persona: "tempo_objections", attemptId: "attempt-1", anamStage: "objections", isMutedRef: { current: false } };
+    config = { persona: "tempo_objections", attemptId: "attempt-1", sessionStage: "objections", isMutedRef: { current: false } };
     const voice = render();
     const avatar = fakeAvatar();
     (voice.avatarRef as { current: unknown }).current = avatar;
@@ -1085,7 +1138,7 @@ describe("a legacy simulation: unchanged", () => {
       chatStage: "discovery",
       openingGreeting: "Yeah? I'm Pat — what do you want to know?",
       attemptId: "attempt-1",
-      anamStage: "discovery",
+      sessionStage: "discovery",
       isMutedRef: { current: false },
     };
     const voice = render();
@@ -1119,5 +1172,464 @@ describe("a legacy simulation: unchanged", () => {
     await vi.advanceTimersByTimeAsync(120_000);
     expect(sent()).toHaveLength(1);
     expect(render().callSeconds).toBe(0);
+  });
+});
+
+// ── Recorded event sequences ───
+// What the hook does with Anam's events as its SDK really sends them, pinned on the hook
+// as it was before the call I/O layer (lib/call-io.ts) went under it. The assertions here
+// stayed exactly as they were when the layer went in.
+
+/**
+ * Anam's message history as its SDK keeps it (4.26.0, modules/MessageHistoryClient.js): one
+ * array for the whole session, sent whole with MESSAGE_HISTORY_UPDATED on every end of
+ * speech. The student's finished words are added at the end; the persona's message is added
+ * at the end when it starts (no update then) and replaced in place as it grows.
+ */
+function recordedHistory(): {
+  studentSaid: (id: string, content: string) => Promise<void>;
+  personaStarted: (id: string, content: string) => void;
+  personaEnded: (id: string, rest: string) => Promise<void>;
+} {
+  const messages: Message[] = [];
+  const update = async (): Promise<void> => {
+    avatarModule.callbacks.onMessageHistoryUpdated?.(messages);
+    await flush();
+  };
+  return {
+    /** The student's finished words: a new message at the end, with an update. */
+    studentSaid: async (id, content) => {
+      messages.push({ id: `user::${id}`, role: "user", content } as unknown as Message);
+      await update();
+    },
+    /** The persona's message starts: added at the end, with no update yet. */
+    personaStarted: (id, content) => {
+      messages.push({ id: `persona::${id}`, role: "persona", content } as unknown as Message);
+    },
+    /** The persona's end of speech: its message gets the rest, in place (added now if it hadn't started), with an update. */
+    personaEnded: async (id, rest) => {
+      const at = messages.findIndex((message) => message.id === `persona::${id}`);
+      const started = messages[at];
+      if (started) {
+        messages[at] = { ...started, content: `${started.content}${rest}` };
+      } else {
+        messages.push({ id: `persona::${id}`, role: "persona", content: rest } as unknown as Message);
+      }
+      await update();
+    },
+  };
+}
+
+describe("recorded event sequences: Dana / Dr. Kim", () => {
+  it("the persona ends normally (its message is last): the reply counts as spoken at that end of speech", async () => {
+    const { avatar } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    history.personaStarted("1", "Hi, this");
+    // Still speaking at 1.2 s: the mic stays closed and nothing more is logged.
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(avatar.setInputMuted.mock.calls).toEqual([[true]]);
+
+    await history.personaEnded("1", " is Dana.");
+    expect(callLines()).toEqual([
+      "[call] turn sent: start",
+      "[call] reply received: endCall false, endReason none, label none",
+      "[call] talk() sent: fallback 3600 ms, 1 talks in flight",
+      "[call] persona end-of-speech received (last message): 1200 ms after talk(), 0 talks still in flight",
+    ]);
+    expect(avatar.setInputMuted.mock.calls).toEqual([[true], [false]]);
+    expect(render().statusText).toBe("Your turn — speak when ready.");
+
+    // Silence counts from that end of speech (1.2 s), so the check-in is due at 21.2 s; the
+    // opening's estimate (3.6 s) passing meanwhile finishes nothing a second time.
+    await vi.advanceTimersByTimeAsync(19_900);
+    expect(sent()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent()).toHaveLength(2);
+    expect(lastSent()?.body).toMatchObject({ silent: true, silenceSeconds: 20, callSeconds: 21 });
+    expect(avatar.setInputMuted.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it("the student's words heard while the persona speaks stay last: its end of speech adds nothing (updated in place) and still finishes the reply", async () => {
+    const { avatar } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    await history.personaEnded("1", "Hi, this is Dana.");
+    await vi.advanceTimersByTimeAsync(300);
+    replies.push({ reply: "We have eight offices.", label: "normal" });
+    await history.studentSaid("2", "How many offices do you have?");
+    expect(avatar.talk).toHaveBeenLastCalledWith("We have eight offices.");
+
+    // The reply starts playing (0.3 s); at 1.3 s the student's "Right." is heard over it and added after it.
+    history.personaStarted("3", "We have");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await history.studentSaid("4", "Right.");
+    // Queued, not sent: the persona is still speaking.
+    expect(sent()).toHaveLength(2);
+    expect(callLines().filter((line) => line.includes("end-of-speech"))).toHaveLength(1);
+
+    // 1.8 s: the reply's end of speech. Its message is updated in place, so "Right." is still last.
+    await vi.advanceTimersByTimeAsync(500);
+    await history.personaEnded("3", " eight offices.");
+    expect(callLines()).toContain("[call] persona end-of-speech received (updated in place): 1500 ms after talk(), 0 talks still in flight");
+    expect(callLines().filter((line) => line.includes("end-of-speech"))).toHaveLength(2);
+
+    // "Right." was heard once: it goes as the next turn after the cooldown (the 2.0 s tick), not lost and not doubled.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sent()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent()).toHaveLength(3);
+    expect(lastSent()?.body).toMatchObject({ newMessage: "Right.", silenceSeconds: 0, callSeconds: 2 });
+    expect(lastSent()?.body.messages).toEqual([
+      { role: "assistant", content: "Hi, this is Dana." },
+      { role: "user", content: "How many offices do you have?" },
+      { role: "assistant", content: "We have eight offices." },
+    ]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sent()).toHaveLength(3);
+  });
+
+  it("the student interrupts the persona: playback stops, the reply counts as spoken there, and their words go as the next turn", async () => {
+    const { avatar } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    await history.personaEnded("1", "Hi, this is Dana.");
+    await vi.advanceTimersByTimeAsync(300);
+    replies.push({ reply: "We have eight offices across the Front Range.", label: "normal" });
+    await history.studentSaid("2", "How many offices do you have?");
+    history.personaStarted("3", "We have eight");
+
+    // 1.3 s: the student starts speaking over the reply. It's the persona's turn, so Silence has nothing to pause yet.
+    await vi.advanceTimersByTimeAsync(1_000);
+    avatarModule.callbacks.onUserSpeechStarted?.("speech-1");
+    // 1.5 s: Anam cuts the reply off.
+    await vi.advanceTimersByTimeAsync(200);
+    avatarModule.callbacks.onTalkStreamInterrupted?.("talk-2");
+    expect(avatar.stopSpeaking).toHaveBeenCalledTimes(1);
+    // 1.6 s: the cut-off message's end of speech; 2.3 s: the student stops; 2.6 s: their words arrive.
+    await vi.advanceTimersByTimeAsync(100);
+    await history.personaEnded("3", "");
+    await vi.advanceTimersByTimeAsync(700);
+    avatarModule.callbacks.onUserSpeechEnded?.("speech-1");
+    await vi.advanceTimersByTimeAsync(300);
+    await history.studentSaid("4", "Sorry, how many again?");
+
+    expect(callLines()).toEqual([
+      "[call] turn sent: start",
+      "[call] reply received: endCall false, endReason none, label none",
+      "[call] talk() sent: fallback 3600 ms, 1 talks in flight",
+      "[call] persona end-of-speech received (last message): 0 ms after talk(), 0 talks still in flight",
+      "[call] turn sent: spoken",
+      "[call] student words received: silence reset",
+      "[call] reply received: endCall false, endReason none, label normal",
+      "[call] talk() sent: fallback 5200 ms, 1 talks in flight",
+      // The interruption finished the reply (1.5 s): the student is still speaking, so Silence pauses at 0.
+      "[call] speech started: silence paused at 0 s",
+      "[call] persona end-of-speech received (last message): 1300 ms after talk(), 0 talks still in flight",
+      "[call] speech ended: silence resumed at 0 s",
+      "[call] turn sent: spoken",
+      "[call] student words received: silence reset",
+      "[call] reply received: endCall false, endReason none, label normal",
+      "[call] talk() sent: fallback 3000 ms, 1 talks in flight",
+    ]);
+    expect(avatar.stopSpeaking).toHaveBeenCalledTimes(1);
+    expect(avatar.talk).toHaveBeenCalledTimes(3);
+    expect(sent()).toHaveLength(3);
+    // The cut-off reply stays in the history in full.
+    expect(lastSent()?.body).toEqual({
+      attemptId: "attempt-1",
+      persona: "tempo_discovery",
+      messages: [
+        { role: "assistant", content: "Hi, this is Dana." },
+        { role: "user", content: "How many offices do you have?" },
+        { role: "assistant", content: "We have eight offices across the Front Range." },
+      ],
+      newMessage: "Sorry, how many again?",
+      callSeconds: 2,
+      silenceSeconds: 0,
+      strikes: { rude: 0, breakCharacter: 0 },
+    });
+    expect(render().userTranscripts).toBe("Sorry, how many again?");
+    expect(render().getFullTranscript()).toBe(
+      [
+        "Persona: Hi, this is Dana.",
+        "Student: How many offices do you have?",
+        "Persona: We have eight offices across the Front Range.",
+        "Student: Sorry, how many again?",
+        "Persona: Mm-hm.",
+      ].join("\n")
+    );
+  });
+
+  it("an earlier talk() still in flight when an update arrives: that update doesn't finish the current reply; the next one does", async () => {
+    const { avatar } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    history.personaStarted("1", "Hi, this is");
+    // No end of speech for the opening: its estimate finishes it at the 3.75 s tick (its talk() still counts).
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(avatar.setInputMuted.mock.calls).toEqual([[true], [false]]);
+    await history.studentSaid("2", "Thanks for having me.");
+    expect(sent()).toHaveLength(2);
+    expect(callLines()).toContain("[call] talk() sent: fallback 3000 ms, 2 talks in flight");
+
+    // 4.1 s: the opening's end of speech arrives late. "Mm-hm." is still playing.
+    await vi.advanceTimersByTimeAsync(100);
+    await history.personaEnded("1", " Dana.");
+    expect(callLines()).toContain("[call] persona end-of-speech received (updated in place): 100 ms after talk(), 1 talks still in flight");
+    // 5 s: "Mm-hm." ends: the reply is finished here.
+    await vi.advanceTimersByTimeAsync(900);
+    await history.personaEnded("3", "Mm-hm.");
+    expect(callLines()).toContain("[call] persona end-of-speech received (last message): 1000 ms after talk(), 0 talks still in flight");
+
+    // Silence counts from 5 s (not from 4.1 s): the check-in at 25 s.
+    await vi.advanceTimersByTimeAsync(19_900);
+    expect(sent()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent()).toHaveLength(3);
+    expect(lastSent()?.body).toMatchObject({ silent: true, silenceSeconds: 20, callSeconds: 25 });
+  });
+
+  it("the end of speech arrives before talk() itself has resolved: the reply is finished there, and the turn stays in flight until talk() resolves", async () => {
+    const { avatar } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    await history.personaEnded("1", "Hi, this is Dana.");
+    await vi.advanceTimersByTimeAsync(300);
+    let talkSent: () => void = () => undefined;
+    avatar.talk.mockImplementationOnce(() => new Promise<void>((resolve) => (talkSent = resolve)));
+    replies.push({ reply: "We have eight offices.", label: "normal" });
+    await history.studentSaid("2", "How many offices do you have?");
+    expect(avatar.talk).toHaveBeenLastCalledWith("We have eight offices.");
+
+    // 1.1 s: the reply's end of speech, with its talk() still pending.
+    await vi.advanceTimersByTimeAsync(800);
+    await history.personaEnded("3", "We have eight offices.");
+    expect(callLines()).toContain("[call] persona end-of-speech received (last message): 800 ms after talk(), 0 talks still in flight");
+    expect(render().statusText).toBe("Your turn — speak when ready.");
+
+    // 1.6 s: the student's next words wait, because that turn hasn't finished sending.
+    await vi.advanceTimersByTimeAsync(500);
+    await history.studentSaid("4", "And how many people?");
+    expect(sent()).toHaveLength(2);
+    talkSent();
+    await flush();
+    expect(sent()).toHaveLength(3);
+    expect(lastSent()?.body).toMatchObject({ newMessage: "And how many people?", silenceSeconds: 0 });
+  });
+
+  it("no event arrives: the reply's estimate finishes it at the tick, and its end of speech arriving late changes nothing", async () => {
+    const { avatar } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    history.personaStarted("1", "Hi, this is");
+    // "Hi, this is Dana." is 4 words: 3.6 s, seen at the 3.75 s tick.
+    await vi.advanceTimersByTimeAsync(3_700);
+    expect(avatar.setInputMuted.mock.calls).toEqual([[true]]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(avatar.setInputMuted.mock.calls).toEqual([[true], [false]]);
+    expect(callLines()).toEqual([
+      "[call] turn sent: start",
+      "[call] reply received: endCall false, endReason none, label none",
+      "[call] talk() sent: fallback 3600 ms, 1 talks in flight",
+    ]);
+
+    // 6 s: the end of speech after all. Logged, and nothing else moves.
+    await vi.advanceTimersByTimeAsync(2_200);
+    await history.personaEnded("1", " Dana.");
+    expect(callLines()).toEqual([
+      "[call] turn sent: start",
+      "[call] reply received: endCall false, endReason none, label none",
+      "[call] talk() sent: fallback 3600 ms, 1 talks in flight",
+      "[call] persona end-of-speech received (last message): 6000 ms after talk(), 0 talks still in flight",
+    ]);
+    expect(avatar.setInputMuted.mock.calls).toEqual([[true], [false]]);
+
+    // Silence has counted from the tick (3.75 s), not from the late event: the check-in at 23.75 s.
+    await vi.advanceTimersByTimeAsync(17_700);
+    expect(sent()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sent()).toHaveLength(2);
+    expect(lastSent()?.body).toMatchObject({ silent: true, silenceSeconds: 20, callSeconds: 23 });
+    expect(render().statusText).toBe("Your turn — speak when ready.");
+  });
+
+  it("a reply the avatar isn't ready for isn't spoken: its talk doesn't count, and the next reply is spoken as usual", async () => {
+    const { avatar } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    await history.personaEnded("1", "Hi, this is Dana.");
+    await vi.advanceTimersByTimeAsync(300);
+    avatar.isReady.mockReturnValueOnce(false);
+    avatar.waitUntilReady.mockResolvedValueOnce(false);
+    replies.push({ reply: "We have eight offices.", label: "normal" });
+    await history.studentSaid("2", "How many offices do you have?");
+    expect(avatar.talk).toHaveBeenCalledTimes(1);
+    expect(render().statusText).toBe("Voice playback failed — speak when ready.");
+    expect(render().personaTranscripts).toBe("We have eight offices.");
+    expect(callLines().filter((line) => line.startsWith("[call] talk() sent"))).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(300);
+    await history.studentSaid("3", "Hello?");
+    expect(avatar.talk).toHaveBeenCalledTimes(2);
+    expect(avatar.talk).toHaveBeenLastCalledWith("Mm-hm.");
+    expect(callLines()[callLines().length - 1]).toBe("[call] talk() sent: fallback 3000 ms, 1 talks in flight");
+  });
+
+  it("the end-call button: the persona is cut off, then the session ends, and what arrives afterwards is ignored", async () => {
+    const { avatar, onCallEnd } = await startDanaCall("Hi, this is Dana.");
+    const history = recordedHistory();
+    await history.personaEnded("1", "Hi, this is Dana.");
+    await vi.advanceTimersByTimeAsync(300);
+    render().endCall();
+    expect(avatar.stopSpeaking).toHaveBeenCalledTimes(1);
+    expect(avatar.endSession).toHaveBeenCalledTimes(1);
+    expect(avatar.stopSpeaking.mock.invocationCallOrder[0] ?? 0).toBeLessThan(avatar.endSession.mock.invocationCallOrder[0] ?? 0);
+    // The next render sees the call inactive: nothing heard after that is handled.
+    render();
+    const linesAtEnd = callLines().length;
+    await history.studentSaid("2", "Hello? Are you there?");
+    await history.personaEnded("3", "Still here.");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sent()).toHaveLength(1);
+    expect(callLines()).toHaveLength(linesAtEnd);
+    expect(onCallEnd).not.toHaveBeenCalled();
+  });
+
+  it("the avatar doesn't come up: startCall fails with the avatar's own error, or the stock line; with no attempt id it doesn't try", async () => {
+    config = { persona: "tempo_discovery", attemptId: "attempt-1", sessionStage: "discovery", isMutedRef: { current: false } };
+    const voice = render();
+    const avatar = fakeAvatar();
+    avatar.waitUntilReady.mockResolvedValue(false);
+    (voice.avatarRef as { current: unknown }).current = avatar;
+
+    await expect(voice.startCall(STREAM)).rejects.toMatchObject({
+      message: "Could not connect to persona in time. Check Anam configuration and try again.",
+    });
+    expect(render().statusText).toBe("Could not connect to persona in time. Check Anam configuration and try again.");
+
+    avatarModule.initError = "Anam session failed (502)";
+    await expect(render().startCall(STREAM)).rejects.toMatchObject({ message: "Anam session failed (502)" });
+    expect(render().statusText).toBe("Anam session failed (502)");
+    expect(avatar.beginStreaming).not.toHaveBeenCalled();
+    expect(avatar.talk).not.toHaveBeenCalled();
+    expect(sent()).toEqual([]);
+
+    // No attempt id: no session config at render, and the start stops before the avatar is asked for anything more.
+    const askedBefore = avatar.waitUntilReady.mock.calls.length;
+    avatarModule.sessionConfigs = [];
+    config = { ...config, attemptId: "  " };
+    await expect(render().startCall(STREAM)).rejects.toMatchObject({ message: "Missing attempt ID or stage for Anam session." });
+    expect(avatarModule.sessionConfigs).toEqual([]);
+    expect(avatar.waitUntilReady.mock.calls).toHaveLength(askedBefore);
+    await expect(render().startCall({ getAudioTracks: () => [] } as unknown as MediaStream)).rejects.toMatchObject({
+      message: "No microphone audio track available.",
+    });
+  });
+});
+
+describe("recorded event sequences: a legacy simulation", () => {
+  /** Starts a legacy call with its fixed greeting; the next render sees it active, and the greeting's flush timers have run. */
+  async function startLegacyCall(): Promise<Record<string, ReturnType<typeof vi.fn>>> {
+    config = {
+      persona: "simulation",
+      chatStage: "discovery",
+      openingGreeting: "Yeah? I'm Pat.",
+      attemptId: "attempt-1",
+      sessionStage: "discovery",
+      isMutedRef: { current: false },
+    };
+    const voice = render();
+    const avatar = fakeAvatar();
+    (voice.avatarRef as { current: unknown }).current = avatar;
+    await voice.startCall(STREAM);
+    render();
+    await vi.advanceTimersByTimeAsync(700);
+    return avatar;
+  }
+
+  it("words heard while the persona speaks wait for talk() to resolve; the persona's own updates do nothing", async () => {
+    const avatar = await startLegacyCall();
+    const history = recordedHistory();
+    await history.personaEnded("1", "Yeah? I'm Pat.");
+    let talkSent: () => void = () => undefined;
+    avatar.talk.mockImplementationOnce(() => new Promise<void>((resolve) => (talkSent = resolve)));
+    replies.push({ reply: "Ovens, mostly." });
+    await history.studentSaid("2", "What do you sell?");
+    expect(avatar.talk).toHaveBeenLastCalledWith("Ovens, mostly.");
+
+    // Heard over the reply, then the reply's end of speech (updated in place): neither sends anything.
+    history.personaStarted("3", "Ovens,");
+    await history.studentSaid("4", "Any fridges?");
+    await history.personaEnded("3", " mostly.");
+    expect(sent()).toHaveLength(1);
+    expect(render().userTranscripts).toBe("Any fridges?");
+
+    // talk() resolves: "speaking" is over, and the queued words go after the cooldown (the 600 ms flush).
+    talkSent();
+    await flush();
+    expect(render().statusText).toBe("Your turn — speak when ready.");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sent()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent()).toEqual([
+      expect.objectContaining({ url: "/api/chat" }),
+      {
+        url: "/api/chat",
+        body: {
+          attemptId: "attempt-1",
+          persona: "simulation",
+          stage: "discovery",
+          messages: [
+            { role: "assistant", content: "Yeah? I'm Pat." },
+            { role: "user", content: "What do you sell?" },
+            { role: "assistant", content: "Ovens, mostly." },
+          ],
+          newMessage: "Any fridges?",
+        },
+      },
+    ]);
+    // No call clock and no "[call]" diagnostics on this path.
+    expect(callLines()).toEqual([]);
+    expect(render().callSeconds).toBe(0);
+  });
+
+  it("the student interrupts: playback stops and the reply still on its way is dropped", async () => {
+    const avatar = await startLegacyCall();
+    const history = recordedHistory();
+    let release: (reply: Record<string, unknown>) => void = () => undefined;
+    replies.push(new Promise((resolve) => (release = resolve)));
+    await history.studentSaid("1", "What do you sell?");
+    expect(render().statusText).toBe("Thinking...");
+
+    avatarModule.callbacks.onTalkStreamInterrupted?.("talk-1");
+    expect(avatar.stopSpeaking).toHaveBeenCalledTimes(1);
+    expect(render().statusText).toBe("Your turn — speak when ready.");
+    release({ reply: "Ovens, mostly." });
+    await flush();
+    // Dropped: not spoken, and not in the history the next turn sends.
+    expect(avatar.talk).toHaveBeenCalledTimes(1);
+    await history.studentSaid("2", "Hello?");
+    expect(sent()).toHaveLength(2);
+    expect(lastSent()?.body).toMatchObject({
+      messages: [{ role: "assistant", content: "Yeah? I'm Pat." }],
+      newMessage: "Hello?",
+    });
+  });
+
+  it("the connection closing: logged with Anam's reason, the status says so, and nothing heard afterwards is handled", async () => {
+    const avatar = await startLegacyCall();
+    const history = recordedHistory();
+    avatarModule.callbacks.onConnectionClosed?.("server_closed_connection", "session expired");
+    expect(vi.mocked(console.warn).mock.calls).toEqual([["[voice] Anam connection closed:", "server_closed_connection", "session expired"]]);
+    expect(render().statusText).toBe("Call connection ended.");
+    avatarModule.callbacks.onConnectionClosed?.("closed");
+    expect(vi.mocked(console.warn).mock.calls[1]).toEqual(["[voice] Anam connection closed:", "closed", ""]);
+    await history.studentSaid("1", "Hello?");
+    expect(sent()).toEqual([]);
+    expect(avatar.endSession).not.toHaveBeenCalled();
+  });
+
+  it("the microphone stream replaced mid-call goes to the avatar; one with no audio track doesn't", async () => {
+    const avatar = await startLegacyCall();
+    const voice = render();
+    const next = { getAudioTracks: () => [{}] } as unknown as MediaStream;
+    voice.replaceAudioStream(next);
+    expect(avatar.updateInputStream.mock.calls).toEqual([[next]]);
+    voice.replaceAudioStream({ getAudioTracks: () => [] } as unknown as MediaStream);
+    expect(avatar.updateInputStream).toHaveBeenCalledTimes(1);
   });
 });

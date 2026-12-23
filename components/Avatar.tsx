@@ -1,7 +1,8 @@
 /**
  * Avatar.tsx
  * Anam WebRTC video avatar for Tempo Discovery / Objection Handling calls.
- * Exposes AvatarRef via forwardRef; voice orchestration lives in useSimulationVoiceSession.
+ * Exposes AvatarRef via forwardRef; the call's I/O on Anam (lib/call-io-anam.ts) drives it
+ * for the voice hook (hooks/useSimulationVoiceSession.ts), which holds the call's rules.
  * Module-level client survives remount (Objection Handling connect→active double-mount).
  */
 
@@ -46,7 +47,7 @@ export type AvatarVoiceCallbacks = {
   onUserSpeechEnded?: (correlationId: string) => void;
 };
 
-/** Extended imperative API used by useSimulationVoiceSession (not on AvatarRef). */
+/** Extended imperative API used by lib/call-io-anam.ts (not on AvatarRef). */
 export type ExtendedAvatarRef = AvatarRef & {
   beginStreaming: (audioStream?: MediaStream) => Promise<void>;
   updateInputStream: (audioStream: MediaStream) => Promise<void>;
@@ -111,14 +112,14 @@ export function getAvatarInitError(): string | null {
 }
 
 /**
- * Sets attempt/stage before startSession (called from voice hook, at render).
+ * Sets attempt/stage before startSession (called from lib/call-io-anam.ts, at the voice hook's render).
  */
 export function setAvatarSessionConfig(config: AvatarSessionConfig): void {
   sessionConfigRef = config;
 }
 
 /**
- * Registers Anam event callbacks (called from voice hook).
+ * Registers Anam event callbacks (called from lib/call-io-anam.ts).
  */
 export function setAvatarVoiceCallbacks(callbacks: AvatarVoiceCallbacks): void {
   voiceCallbacks = callbacks;

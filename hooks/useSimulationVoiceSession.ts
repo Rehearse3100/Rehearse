@@ -1,8 +1,10 @@
 /**
  * useSimulationVoiceSession.ts
- * Anam custom-LLM voice stages: Anam STT/TTS/avatar, with the persona's lines from the
- * server (the browser sends a persona key and the attempt id, never a prompt). Does not
- * acquire media — caller supplies the lobby MediaStream on join. Two paths, by persona:
+ * The voice stages' call: the student's speech in, the persona's speech out and the avatar
+ * come from the call I/O (the contracts in lib/call-io.ts; lib/call-io-provider.ts picks the
+ * vendor behind them), and the persona's lines from the server (the browser sends a persona
+ * key and the attempt id, never a prompt). Does not acquire media — caller supplies the
+ * lobby MediaStream on join. Two paths, by persona:
  *
  * ── Dana (tempo_discovery) and Dr. Kim (tempo_objections): CALL_PERSONAS ───
  * Every turn goes to the shared call brain, POST /api/student/call-turn (CallTurnRequest
@@ -18,40 +20,36 @@
  *   once per muted stretch, after CALL_TIMINGS.mutedReminder seconds muted on the
  *   student's turn; it goes before a due silent turn), from CALL_TIMINGS and the clock
  *   rules in lib/call-clock.ts, checked every CLOCK_TICK_MS on the student's turn.
- * A reply is "spoken" at Anam's real end of speech: MESSAGE_HISTORY_UPDATED ending on the
- * persona, or one that adds nothing and ends on the student's message already handled (the
- * SDK updates the persona's message in place, so words heard while it spoke stay last).
- * talk() calls are counted against those events, and an event finishes the reply only once
- * none is left in flight. If none comes, the reply counts as spoken
- * speechFallbackMs(reply) after talk() (lib/call-clock.ts: an estimate of how long it takes
- * to say). Silence counts from there. Only the student's words (a transcript that becomes a
- * turn) reset it. A speech start with no words (Anam's USER_SPEECH_STARTED until
- * USER_SPEECH_ENDED, or USER_SPEECH_DROPPED_MS with no end, as Anam's events reference
- * advises) only pauses it: Silence then carries on from its paused value, so a long answer
+ * A reply is "spoken" when its own speech finishes, said in full or cut off (the voice's
+ * `finished` for that reply; an earlier reply finishing leaves it playing). If that never
+ * comes, the reply counts as spoken speechFallbackMs(reply) after it went out
+ * (lib/call-clock.ts: an estimate of how long it takes to say). Silence counts from there.
+ * Only the student's words (an utterance that becomes a turn) reset it. A speech start with
+ * no words (the hearing's speechStarted until speechEnded, or USER_SPEECH_DROPPED_MS with no
+ * end) only pauses it: Silence then carries on from its paused value, so a long answer
  * never gets the check-in and a cough or click never restarts the count. Pauses don't
  * stack, none opens while muted, and muting ends an open one at once. A check-in,
  * afterCheckIn or mute reminder also waits CALL_TIMINGS.quietGapAfterSpeech after the last
  * speech start or end (not while muted), so none fires between the student stopping and
  * their words arriving; time marks don't wait. USER_SPEECH_DROPPED_MS is 30 s, so a long
  * answer without a speech end never resumes Silence mid-answer.
- * TALK_STREAM_INTERRUPTED (the student cut the persona off) only stops playback: a turn in
- * flight carries on. Queued words go on the next clock tick (and on unmute). A silent turn
- * or mute reminder whose request fails doesn't count.
- * endCall from the route: the mic is muted (the Avatar API), the ending's fallback is armed,
- * the reply is spoken in full, the avatar stops, and onCallEnd(endReason) ends the call the
- * way the end-call button does (which, during an ending, keeps the ending's reason:
- * getPendingEndReason). The local safety stop ends the call the same way, once, with
- * "backstop" when the clock passes CALL_TIMINGS.backstop.
+ * The voice's interrupted event (the student cut the persona off) only stops playback: a
+ * turn in flight carries on. Queued words go on the next clock tick (and on unmute). A
+ * silent turn or mute reminder whose request fails doesn't count.
+ * endCall from the route: the mic is muted (the hearing's own mute), the ending's fallback
+ * is armed, the reply is spoken in full, the call I/O's session ends, and
+ * onCallEnd(endReason) ends the call the way the end-call button does (which, during an
+ * ending, keeps the ending's reason: getPendingEndReason). The local safety stop ends the
+ * call the same way, once, with "backstop" when the clock passes CALL_TIMINGS.backstop.
  * A lost connection: the browser's offline event starts a CALL_TIMINGS.connectionLostLimit
- * timer; online again first, the call carries on. Anam's CONNECTION_CLOSED mid-call is
- * final (SDK 4.26.0 retries on its own first and has no public "reconnecting" event), so
- * the call ends with "connection_lost" at once when the browser is online, or, offline, as
- * soon as it is back online (so the save can go through) or at the limit. Every one of
- * these ends the call once, through onCallEnd("connection_lost"); an ending under way
- * finishes with its own reason instead.
- * The hook exposes callSeconds from the clock. pauseMic / resumeMic are Anam's own input
- * mute (the Avatar's setInputMuted) on the stream startCall was given; muted time counts
- * as silence (the mute reminder comes first), and unmuting alone resets nothing.
+ * timer; online again first, the call carries on. The face's connectionClosed mid-call is
+ * final (lib/call-io.ts), so the call ends with "connection_lost" at once when the browser
+ * is online, or, offline, as soon as it is back online (so the save can go through) or at
+ * the limit. Every one of these ends the call once, through onCallEnd("connection_lost");
+ * an ending under way finishes with its own reason instead.
+ * The hook exposes callSeconds from the clock. pauseMic / resumeMic are the hearing's own
+ * mute on the stream startCall was given; muted time counts as silence (the mute reminder
+ * comes first), and unmuting alone resets nothing.
  * Diagnostics: one console.info line, prefixed "[call]", per turn sent, reply received,
  * talk() sent, persona end of speech, ending finished, silence turn or mute reminder due,
  * safety stop, lost connection, speech pause (started, ended, dropped, or ended by a mute,
@@ -60,13 +58,13 @@
  *
  * ── Every other persona (legacy "simulation" calls): unchanged ───
  * GPT via POST /api/chat; the opening is openingGreeting (or the default greeting);
- * "speaking" ends when talk() resolves; no clock (callSeconds stays 0).
+ * "speaking" ends when the reply has gone out to the voice (its speech's `sent`); no clock
+ * (callSeconds stays 0).
  */
 
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MessageRole, type Message } from "@anam-ai/js-sdk";
 import {
   CALL_END_REASONS,
   CALL_TIMINGS,
@@ -100,16 +98,11 @@ import {
   type CallClock,
   type TurnSource,
 } from "@/lib/call-clock";
+import type { CallIO, CallIOStage, Speech } from "@/lib/call-io";
+import { createCallIO } from "@/lib/call-io-provider";
 import type { ChatPersona, LegacyChatStage } from "@/lib/chat-personas";
 import { SIMULATION_POST_SPEAK_COOLDOWN_MS } from "@/lib/constants";
 import { buildDefaultOpeningGreeting } from "@/lib/persona";
-import type { AnamSessionStage } from "@/lib/tempo-anam-config";
-import {
-  getAvatarInitError,
-  setAvatarSessionConfig,
-  setAvatarVoiceCallbacks,
-  type ExtendedAvatarRef,
-} from "@/components/Avatar";
 import type { AvatarRef, ChatMessage } from "@/types";
 
 export type SimulationVoiceConfig = {
@@ -120,13 +113,13 @@ export type SimulationVoiceConfig = {
   /** Legacy personas only: the fixed opening line (call personas ask the brain for theirs). */
   openingGreeting?: string;
   isMutedRef?: React.MutableRefObject<boolean>;
-  /** The student's attempt (the Anam session, /api/chat and the call brain are checked against it). */
+  /** The student's attempt (the call I/O's session, /api/chat and the call brain are checked against it). */
   attemptId: string;
-  /** Which Anam avatar and voice the session uses. */
-  anamStage: AnamSessionStage;
+  /** The call stage whose face and voice the session uses. */
+  sessionStage: CallIOStage;
   /**
    * Call personas only: the brain ended the call (endCall), called once the reply has been
-   * spoken and the avatar has stopped; or the call ended locally ("backstop",
+   * spoken and the session has ended; or the call ended locally ("backstop",
    * "connection_lost"). End the call as the end-call button does.
    */
   onCallEnd?: (endReason: Exclude<CallSessionEndReason, "student">) => void;
@@ -140,14 +133,14 @@ export type SimulationVoiceReturn = {
   /** Call personas: the call time in whole seconds (frozen when the call ends); 0 otherwise. */
   callSeconds: number;
   getFullTranscript: () => string;
-  /** Starts Anam streaming using an audio-only MediaStream (not the PiP video stream). */
+  /** Starts the call on an audio-only MediaStream (not the PiP video stream). */
   startCall: (audioStream: MediaStream) => Promise<void>;
   endCall: () => void;
-  /** Legacy calls: swaps Anam's mic input (useVideoCall's new stream after unmute). */
+  /** Legacy calls: swaps the call's mic input (useVideoCall's new stream after unmute). */
   replaceAudioStream: (audioStream: MediaStream) => void;
-  /** Mutes Anam's mic input (Anam's own input mute) without ending the call. */
+  /** Mutes the call's mic input (the hearing's own mute) without ending the call. */
   pauseMic: () => void;
-  /** Unmutes Anam's mic input: the same stream (the lobby's) carries on. */
+  /** Unmutes the call's mic input: the same stream (the lobby's) carries on. */
   resumeMic: () => void;
   /** Call personas: the reason of the persona's ending under way (its closing line is being spoken), or null. */
   getPendingEndReason: () => CallEndReason | null;
@@ -165,16 +158,12 @@ type CallStrikes = { rude: number; breakCharacter: number };
  */
 type EndingFinish = "event" | "fallback" | "interrupted" | "not spoken" | "safety stop" | "connection lost";
 
-/** How a speech pause ended with no words: Anam's USER_SPEECH_ENDED, or the dropped rule (USER_SPEECH_DROPPED_MS). */
+/** How a speech pause ended with no words: the hearing's speechEnded, or the dropped rule (USER_SPEECH_DROPPED_MS). */
 type SpeechPauseEnd = "ended" | "dropped";
 
 /** False only when the browser says it is offline (navigator.onLine). */
 function isBrowserOnline(): boolean {
   return typeof navigator === "undefined" || navigator.onLine !== false;
-}
-
-function getExtendedAvatar(ref: AvatarRef | null): ExtendedAvatarRef | null {
-  return ref as ExtendedAvatarRef | null;
 }
 
 /** The call-turn response's fields the hook uses, or null when the body isn't a reply. */
@@ -194,16 +183,28 @@ function readCallTurnResponse(
 }
 
 /**
- * Voice hook with Anam playback and turn-taking for discovery / objections.
+ * Voice hook with avatar playback and turn-taking for discovery / objections.
  */
 export function useSimulationVoiceSession(
   config: SimulationVoiceConfig
 ): SimulationVoiceReturn {
-  // The Anam session config (attempt and stage), set here only: synchronous on every
-  // render, so it is in place before any connect effect calls startSession.
+  const avatarRef = useRef<AvatarRef>(null);
+  const isActiveRef = useRef(false);
+  /**
+   * The call's I/O (lib/call-io.ts), built once: it reaches the Avatar through avatarRef,
+   * and drops what it hears while the call isn't active.
+   */
+  const ioRef = useRef<CallIO | null>(null);
+  if (ioRef.current === null) {
+    ioRef.current = createCallIO({ surface: avatarRef, isActive: () => isActiveRef.current });
+  }
+  const io = ioRef.current;
+
+  // The call I/O's session (attempt and stage), set here only: synchronous on every
+  // render, so it is in place before any connect effect starts the face.
   const sessionAttemptId = config.attemptId.trim();
   if (sessionAttemptId) {
-    setAvatarSessionConfig({ attemptId: sessionAttemptId, stage: config.anamStage });
+    io.face.prepare({ attemptId: sessionAttemptId, stage: config.sessionStage });
   }
 
   const [isActive, setIsActive] = useState(false);
@@ -213,7 +214,6 @@ export function useSimulationVoiceSession(
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [callSeconds, setCallSeconds] = useState(0);
 
-  const avatarRef = useRef<AvatarRef>(null);
   const isSpeakingRef = useRef(false);
   const isProcessingUserRef = useRef(false);
   const canListenAfterRef = useRef(0);
@@ -221,47 +221,44 @@ export function useSimulationVoiceSession(
   const llmEpochRef = useRef(0);
   const messagesRef = useRef<ChatMessage[]>([]);
   const transcriptLinesRef = useRef<string[]>([]);
-  const isActiveRef = useRef(false);
   const configRef = useRef(config);
   const pendingUtteranceRef = useRef("");
-  const processedUserMessageIdsRef = useRef<Set<string>>(new Set());
   const greetingDeliveredRef = useRef(false);
 
   // ── Call personas only (the shared call brain) ───
   /** The call clock (lib/call-clock.ts): the ref is the source of truth; callSeconds re-renders. */
   const clockRef = useRef<CallClock>(emptyCallClock());
   const strikesRef = useRef<CallStrikes>({ rude: 0, breakCharacter: 0 });
-  /** A reply is being spoken: Silence waits for Anam's end of speech (or the fallback). */
+  /** A reply is being spoken: Silence waits for its speech to finish (or the fallback). */
   const isAwaitingSpeechEndRef = useRef(false);
   const speechSentAtRef = useRef(0);
-  /** The last talk()'s fallback: speechFallbackMs of its text, counted from speechSentAtRef. */
+  /** The last reply's fallback: speechFallbackMs of its text, counted from speechSentAtRef. */
   const speechFallbackMsRef = useRef(0);
-  /** The history's length at Anam's last MESSAGE_HISTORY_UPDATED (an update adding nothing is a persona message ending in place). */
-  const historyLengthRef = useRef(0);
   /**
-   * talk() commands sent this call whose end of speech hasn't come yet (one end of speech
-   * per talk(), said in full or cut off, is assumed, as on the tester page). The ending
-   * waits for 0, so an earlier reply still being spoken can't stop the goodbye.
+   * The speech of the reply being spoken: the one whose end finishes the reply, or, in an
+   * ending, the call (an earlier reply still being spoken can't stop the goodbye). Null
+   * while the next reply is on its way out.
    */
-  const talksInFlightRef = useRef(0);
+  const currentSpeechRef = useRef<Speech | null>(null);
   /** The brain ended the call and the reply is being spoken: why (null otherwise). */
   const endingReasonRef = useRef<CallEndReason | null>(null);
   const endingTimerRef = useRef<number | null>(null);
   /**
-   * When Anam last said the student started speaking (null once they stopped, the dropped
-   * rule passed, or they muted). The speech pause itself is in the clock (silencePausedAt).
+   * When the hearing last said the student started speaking (null once they stopped, the
+   * dropped rule passed, or they muted). The speech pause itself is in the clock (silencePausedAt).
    */
   const studentSpeechStartedAtRef = useRef<number | null>(null);
   const sendCallTurnRef = useRef<(text: string, via: TurnSource) => Promise<boolean>>(async () => false);
   const runClockChecksRef = useRef<() => void>(() => undefined);
   const finishPersonaSpeechRef = useRef<(status?: string) => void>(() => undefined);
+  const handleSpeechFinishedRef = useRef<(speech: Speech, how: string) => void>(() => undefined);
   const completePersonaEndingRef = useRef<(how: EndingFinish) => void>(() => undefined);
   const releaseSilenceHoldRef = useRef<(how: SpeechPauseEnd) => void>(() => undefined);
   const pauseSilenceForSpeechRef = useRef<() => void>(() => undefined);
   /** The lost-connection timer (CALL_TIMINGS.connectionLostLimit), or null when the connection is fine. */
   const connectionLostTimerRef = useRef<number | null>(null);
-  /** Anam reported its connection closed mid-call: the call can't go on (the SDK doesn't come back after it). */
-  const isAnamClosedRef = useRef(false);
+  /** The face's connection closed mid-call: the call can't go on (a closed connection doesn't come back). */
+  const isConnectionClosedRef = useRef(false);
   const endCallForLostConnectionRef = useRef<(why: string) => void>(() => undefined);
 
   useEffect(() => {
@@ -331,9 +328,8 @@ export function useSimulationVoiceSession(
       let playbackFailed = false;
 
       try {
-        const avatar = getExtendedAvatar(avatarRef.current);
-        if (avatar && !avatar.isReady()) {
-          const ready = await avatar.waitUntilReady();
+        if (io.face.isMounted() && !io.face.isReady()) {
+          const ready = await io.face.waitUntilReady();
           if (!ready || epoch !== playbackEpochRef.current) {
             setStatusText("Avatar not ready — reload and try again.");
             playbackFailed = true;
@@ -345,7 +341,7 @@ export function useSimulationVoiceSession(
           return;
         }
 
-        await avatar?.talk(text);
+        await io.voice.speak(text).sent;
         canListenAfterRef.current = Date.now() + SIMULATION_POST_SPEAK_COOLDOWN_MS;
       } catch (err) {
         console.error(err);
@@ -361,7 +357,7 @@ export function useSimulationVoiceSession(
         }
       }
     },
-    [appendTranscript, scheduleFlushPending]
+    [io, appendTranscript, scheduleFlushPending]
   );
 
   // ── Call personas: clock, speech and turns ───
@@ -387,7 +383,7 @@ export function useSimulationVoiceSession(
   }, []);
 
   /**
-   * The persona's reply has been spoken (Anam's end of speech, the fallback, or it couldn't
+   * The persona's reply has been spoken (its speech finished, the fallback, or it couldn't
    * be spoken): Silence counts from now, the opening gate opens (and the mic unmutes) after
    * the first reply, queued speech goes, then a due time mark or check-in.
    */
@@ -406,7 +402,7 @@ export function useSimulationVoiceSession(
         greetingDeliveredRef.current = true;
         pendingUtteranceRef.current = "";
         if (!isMicMuted()) {
-          getExtendedAvatar(avatarRef.current)?.setInputMuted(false);
+          io.hearing.setMuted(false);
         }
       }
       if (isActiveRef.current) {
@@ -415,34 +411,34 @@ export function useSimulationVoiceSession(
       scheduleFlushPending();
       runClockChecksRef.current();
     },
-    [updateClock, scheduleFlushPending]
+    [io, updateClock, scheduleFlushPending]
   );
 
   finishPersonaSpeechRef.current = finishPersonaSpeech;
 
   /**
-   * Sends a call persona's reply to the avatar. True when the talk command went out (the
-   * reply then counts as spoken at Anam's end of speech); false when it couldn't be spoken.
+   * Sends a call persona's reply to the voice. True when it went out (the reply then counts
+   * as spoken when its speech finishes); false when it couldn't be spoken.
    */
   const speakCallReply = useCallback(
     async (text: string): Promise<boolean> => {
       setPersonaTranscripts(text);
       appendTranscript("Persona", text);
       isSpeakingRef.current = true;
-      // Set before talk(): the end of speech may arrive before talk() resolves.
+      // Set before the reply goes out: its speech may finish before its `sent` resolves.
       isAwaitingSpeechEndRef.current = true;
       speechSentAtRef.current = Date.now();
       speechFallbackMsRef.current = speechFallbackMs(text);
-      talksInFlightRef.current += 1;
+      // The reply before this one is no longer the one waited for.
+      currentSpeechRef.current = null;
       const epoch = playbackEpochRef.current;
 
       try {
-        const avatar = getExtendedAvatar(avatarRef.current);
-        if (!avatar) {
+        if (!io.face.isMounted()) {
           throw new Error("Avatar not ready — reload and try again.");
         }
-        if (!avatar.isReady()) {
-          const ready = await avatar.waitUntilReady();
+        if (!io.face.isReady()) {
+          const ready = await io.face.waitUntilReady();
           if (!ready) {
             throw new Error("Avatar not ready — reload and try again.");
           }
@@ -450,20 +446,26 @@ export function useSimulationVoiceSession(
         if (epoch !== playbackEpochRef.current) {
           return false;
         }
-        console.info(`[call] talk() sent: fallback ${speechFallbackMsRef.current} ms, ${talksInFlightRef.current} talks in flight`);
-        await avatar.talk(text);
+        // The count includes this reply, which goes out next.
+        console.info(`[call] talk() sent: fallback ${speechFallbackMsRef.current} ms, ${io.voice.inFlight() + 1} talks in flight`);
+        const speech = io.voice.speak(text);
+        currentSpeechRef.current = speech;
+        // An error while the end of speech is handled is logged here, not left unhandled.
+        void speech.finished
+          .then((how: string): void => handleSpeechFinishedRef.current(speech, how))
+          .catch((err: unknown): void => console.error(err));
+        await speech.sent;
         return true;
       } catch (err) {
         console.error(err);
-        talksInFlightRef.current = Math.max(0, talksInFlightRef.current - 1);
         isAwaitingSpeechEndRef.current = false;
         return false;
       }
     },
-    [appendTranscript]
+    [io, appendTranscript]
   );
 
-  /** Arms the ending's fallback: even with no end of speech, the call ends at the closing line's estimate from its talk(). */
+  /** Arms the ending's fallback: even if its speech never finishes, the call ends at the closing line's estimate from when it went out. */
   const armEndingFallback = useCallback((): void => {
     clearEndingTimer();
     const remainingMs = Math.max(0, speechSentAtRef.current + speechFallbackMsRef.current - Date.now());
@@ -473,8 +475,8 @@ export function useSimulationVoiceSession(
   /**
    * endCall from the brain: the clock stops and nothing more is sent; the mic is muted so
    * the student can't cut the reply off; the reply is spoken in full (then, or after the
-   * fallback, completePersonaEnding stops the avatar and calls onCallEnd). The fallback is
-   * armed before talk() is awaited, so a talk() that never settles still ends the call.
+   * fallback, completePersonaEnding ends the session and calls onCallEnd). The fallback is
+   * armed before the reply's sending is awaited, so one that never settles still ends the call.
    */
   const endCallByPersona = useCallback(
     async (reply: string, endReason: CallEndReason): Promise<void> => {
@@ -482,12 +484,12 @@ export function useSimulationVoiceSession(
       updateClock((current) => endCallClock(current, Date.now()));
       pendingUtteranceRef.current = "";
       studentSpeechStartedAtRef.current = null;
-      getExtendedAvatar(avatarRef.current)?.setInputMuted(true);
+      io.hearing.setMuted(true);
       if (!reply) {
         completePersonaEndingRef.current("not spoken");
         return;
       }
-      // speakCallReply sets the talk's time and estimate before its first await, so the
+      // speakCallReply sets the reply's time and estimate before its first await, so the
       // fallback can be armed from them now.
       const speaking = speakCallReply(reply);
       armEndingFallback();
@@ -500,7 +502,7 @@ export function useSimulationVoiceSession(
         completePersonaEndingRef.current("not spoken");
       }
     },
-    [updateClock, speakCallReply, armEndingFallback]
+    [io, updateClock, speakCallReply, armEndingFallback]
   );
 
   /**
@@ -724,7 +726,7 @@ export function useSimulationVoiceSession(
   pauseSilenceForSpeechRef.current = pauseSilenceForSpeech;
 
   /**
-   * The student stopped speaking (Anam's USER_SPEECH_ENDED: "ended"), or their start had no
+   * The student stopped speaking (the hearing's speechEnded: "ended"), or their start had no
    * end within USER_SPEECH_DROPPED_MS ("dropped"): with no words, an open speech pause ends
    * and Silence carries on from its paused value (the paused time doesn't count). It never
    * restarts Silence: only the student's words do (a turn). No pause open: nothing changes.
@@ -749,7 +751,7 @@ export function useSimulationVoiceSession(
     if (!isCallPersona(configRef.current.persona) || !isActiveRef.current || endingReasonRef.current !== null) {
       return;
     }
-    // Muted: Anam can't hear the student, so nothing pauses (a pause would hold the mute reminder).
+    // Muted: the student can't be heard, so nothing pauses (a pause would hold the mute reminder).
     if (isMicMuted()) {
       return;
     }
@@ -766,35 +768,37 @@ export function useSimulationVoiceSession(
       return;
     }
     // Recorded before Silence resumes, so a check-in already due waits for the quiet gap
-    // (their words usually arrive within it). Muted, Anam can't hear them: not recorded.
+    // (their words usually arrive within it). Muted, they can't be heard: not recorded.
     if (!isMicMuted()) {
       updateClock((current) => clockAfterSpeechEvent(current, Date.now()));
     }
     releaseSilenceHold("ended");
   }, [releaseSilenceHold, updateClock]);
 
-  /** Anam's end of speech for a persona message (`how`: how handleMessageHistoryUpdated saw it, for the log). */
-  const handlePersonaSpeechEnded = useCallback(
-    (how: string): void => {
-      talksInFlightRef.current = Math.max(0, talksInFlightRef.current - 1);
+  /** A reply's speech finished (`speech`: that reply's; `how`: how the voice saw its end, for the log). */
+  const handleSpeechFinished = useCallback(
+    (speech: Speech, how: string): void => {
       console.info(
-        `[call] persona end-of-speech received (${how}): ${Date.now() - speechSentAtRef.current} ms after talk(), ${talksInFlightRef.current} talks still in flight`
+        `[call] persona end-of-speech received (${how}): ${Date.now() - speechSentAtRef.current} ms after talk(), ${io.voice.inFlight()} talks still in flight`
       );
+      const isCurrentReply = speech === currentSpeechRef.current;
       if (endingReasonRef.current !== null) {
-        // The ending: stop once every talk() has ended. An earlier reply ending first leaves
-        // the fallback as it is (the closing line's estimate from its talk()).
-        if (talksInFlightRef.current === 0) {
+        // The ending: stop once the closing line has finished. An earlier reply finishing
+        // first leaves the fallback as it is (the closing line's estimate from when it went out).
+        if (isCurrentReply) {
           completePersonaEndingRef.current("event");
         }
         return;
       }
-      // An earlier reply's end (one still in flight) leaves the current reply playing.
-      if (isAwaitingSpeechEndRef.current && talksInFlightRef.current === 0) {
+      // An earlier reply's end leaves the current reply playing.
+      if (isAwaitingSpeechEndRef.current && isCurrentReply) {
         finishPersonaSpeech();
       }
     },
-    [finishPersonaSpeech]
+    [io, finishPersonaSpeech]
   );
+
+  handleSpeechFinishedRef.current = handleSpeechFinished;
 
   const handleUserSentence = useCallback(
     async (text: string): Promise<void> => {
@@ -872,79 +876,40 @@ export function useSimulationVoiceSession(
 
   handleUserSentenceRef.current = handleUserSentence;
 
-  const handleMessageHistoryUpdated = useCallback(
-    (history: Message[]): void => {
-      const previousLength = historyLengthRef.current;
-      historyLengthRef.current = history.length;
-      if (!isActiveRef.current || history.length === 0) {
-        return;
-      }
-
-      const last = history[history.length - 1];
-      // Call personas: the persona finished speaking (or was cut off). Anam's SDK sends this
-      // event on every end of speech with the whole history; it adds a message at the end
-      // only when the message starts and updates a persona message in place. So when the
-      // student's words were added while the persona spoke, its end of speech comes with
-      // their message (already handled) still last and nothing added since the last update.
-      if (isCallPersona(configRef.current.persona)) {
-        if (last.role === MessageRole.PERSONA) {
-          handlePersonaSpeechEnded("last message");
-          return;
-        }
-        if (
-          last.role === MessageRole.USER &&
-          processedUserMessageIdsRef.current.has(last.id) &&
-          history.length === previousLength
-        ) {
-          handlePersonaSpeechEnded("updated in place");
-          return;
-        }
-      }
-      if (last.role !== MessageRole.USER) {
-        return;
-      }
-
-      if (processedUserMessageIdsRef.current.has(last.id)) {
-        return;
-      }
-      processedUserMessageIdsRef.current.add(last.id);
-
-      const trimmed = last.content.trim();
-      if (!trimmed) {
-        return;
-      }
-
+  /** A finished student turn from the hearing (its words, trimmed and not empty; each turn comes once). */
+  const handleUtterance = useCallback(
+    (text: string): void => {
       // Ignore mic/STT until the opening has been delivered (call personas: until it has been spoken).
       if (!greetingDeliveredRef.current) {
         return;
       }
 
-      setUserTranscripts(trimmed);
+      setUserTranscripts(text);
 
       if (!canProcessStudentSpeech()) {
-        queuePendingUtterance(trimmed);
+        queuePendingUtterance(text);
         return;
       }
 
-      void handleUserSentence(trimmed);
+      void handleUserSentence(text);
     },
-    [handleUserSentence, canProcessStudentSpeech, handlePersonaSpeechEnded]
+    [handleUserSentence, canProcessStudentSpeech]
   );
 
-  const handleTalkStreamInterrupted = useCallback((): void => {
+  const handleSpeechInterrupted = useCallback((): void => {
     if (isCallPersona(configRef.current.persona)) {
       if (endingReasonRef.current !== null) {
         // The closing line was cut off: the call ends now, unless an earlier reply is still
-        // in flight (then the fallback stands). Anam's talk() returns no correlation id to
-        // match this event against, so the count decides.
-        if (talksInFlightRef.current <= 1) {
+        // in flight (then the fallback stands). The event doesn't say which reply was cut
+        // off, so the count decides.
+        if (io.voice.inFlight() <= 1) {
           completePersonaEndingRef.current("interrupted");
         }
         return;
       }
       // Only playback stops: a turn in flight carries on, and its reply is still spoken.
       isSpeakingRef.current = false;
-      getExtendedAvatar(avatarRef.current)?.stopSpeaking();
+      io.voice.stopAll();
       scheduleFlushPending();
       // The reply was cut off, so it counts as spoken (Silence counts from now).
       if (isAwaitingSpeechEndRef.current) {
@@ -956,12 +921,12 @@ export function useSimulationVoiceSession(
     llmEpochRef.current += 1;
     isSpeakingRef.current = false;
     isProcessingUserRef.current = false;
-    getExtendedAvatar(avatarRef.current)?.stopSpeaking();
+    io.voice.stopAll();
     if (isActiveRef.current) {
       setStatusText("Your turn — speak when ready.");
     }
     scheduleFlushPending();
-  }, [scheduleFlushPending]);
+  }, [io, scheduleFlushPending]);
 
   /**
    * The local safety stop (the clock passed the backstop): the call ends now through the
@@ -1001,7 +966,7 @@ export function useSimulationVoiceSession(
   }, []);
 
   /**
-   * The browser is back online while the timer runs: the call carries on, unless Anam's
+   * The browser is back online while the timer runs: the call carries on, unless the face's
    * connection closed meanwhile (it doesn't come back), and then it ends now, while the
    * network is up for the save.
    */
@@ -1009,7 +974,7 @@ export function useSimulationVoiceSession(
     if (connectionLostTimerRef.current === null) {
       return;
     }
-    if (isAnamClosedRef.current) {
+    if (isConnectionClosedRef.current) {
       endCallForLostConnectionRef.current("back online");
       return;
     }
@@ -1017,22 +982,22 @@ export function useSimulationVoiceSession(
     console.info("[call] connection back: the call carries on");
   }, [clearConnectionLostTimer]);
 
+  /** The face's connection closed for good (`reason`: what closed, for the log). */
   const handleConnectionClosed = useCallback(
-    (reason: string, details?: string): void => {
-      console.warn("[voice] Anam connection closed:", reason, details ?? "");
+    (reason: string): void => {
       setStatusText("Call connection ended.");
-      // Call personas: Anam has already tried to reconnect, and its session doesn't come back
-      // after this (our own endSession's close comes after the call has ended: nothing to do).
+      // Call personas: a closed connection doesn't come back (the close our own ending of the
+      // session brings comes after the call has ended: nothing to do).
       if (isCallPersona(configRef.current.persona)) {
         const isLive = clockRef.current.startedAt !== null && clockRef.current.endedAt === null;
         if (endingReasonRef.current !== null) {
           completePersonaEndingRef.current("connection lost");
         } else if (isLive) {
-          isAnamClosedRef.current = true;
+          isConnectionClosedRef.current = true;
           if (isBrowserOnline()) {
-            endCallForLostConnectionRef.current("Anam's connection closed");
+            endCallForLostConnectionRef.current(reason);
           } else {
-            startConnectionLostTimer("Anam's connection closed while offline");
+            startConnectionLostTimer(`${reason} while offline`);
           }
         }
       }
@@ -1041,27 +1006,21 @@ export function useSimulationVoiceSession(
     [startConnectionLostTimer]
   );
 
-  // ── Anam event wiring ──────────────────────────────────────────────────────
+  // ── Call I/O event wiring ──────────────────────────────────────────────────
 
-  useEffect(() => {
-    setAvatarVoiceCallbacks({
-      onMessageHistoryUpdated: handleMessageHistoryUpdated,
-      onTalkStreamInterrupted: handleTalkStreamInterrupted,
-      onConnectionClosed: handleConnectionClosed,
-      onUserSpeechStarted: handleUserSpeechStarted,
-      onUserSpeechEnded: handleUserSpeechEnded,
-    });
-
-    return () => {
-      setAvatarVoiceCallbacks({});
-    };
-  }, [
-    handleMessageHistoryUpdated,
-    handleTalkStreamInterrupted,
-    handleConnectionClosed,
-    handleUserSpeechStarted,
-    handleUserSpeechEnded,
-  ]);
+  useEffect(
+    () =>
+      io.listen({
+        hearing: {
+          speechStarted: handleUserSpeechStarted,
+          speechEnded: handleUserSpeechEnded,
+          utterance: handleUtterance,
+        },
+        voice: { interrupted: handleSpeechInterrupted },
+        face: { connectionClosed: handleConnectionClosed },
+      }),
+    [io, handleUtterance, handleSpeechInterrupted, handleConnectionClosed, handleUserSpeechStarted, handleUserSpeechEnded]
+  );
 
   // ── Call personas: the clock tick ───
   // While the call runs: refresh callSeconds, stop the call past the backstop, apply the
@@ -1133,48 +1092,41 @@ export function useSimulationVoiceSession(
         throw new Error("No microphone audio track available.");
       }
 
-      // The session config itself was set at render (the top of this hook).
+      // The session itself was set at render (the top of this hook).
       if (!configRef.current.attemptId.trim()) {
-        throw new Error("Missing attempt ID or stage for Anam session.");
+        throw new Error(io.face.missingSessionMessage());
       }
 
       try {
-        const avatar = getExtendedAvatar(avatarRef.current);
-        avatar?.resumeAudioContext();
+        io.face.resumePlayback();
         setIsActive(true);
         setMessages([]);
         messagesRef.current = [];
         transcriptLinesRef.current = [];
-        processedUserMessageIdsRef.current.clear();
-        historyLengthRef.current = 0;
         setUserTranscripts("");
         setPersonaTranscripts("");
         pendingUtteranceRef.current = "";
         greetingDeliveredRef.current = false;
 
-        const sessionReady = await avatar?.waitUntilReady();
+        const sessionReady = await io.face.waitUntilReady();
         if (!sessionReady) {
-          throw new Error(
-            getAvatarInitError() ??
-              "Could not connect to persona in time. Check Anam configuration and try again."
-          );
+          throw new Error(io.face.notReadyMessage());
         }
 
-        avatar?.setInputMuted(true);
-        await avatar?.beginStreaming(audioStream);
-        await avatar?.waitForSessionReady();
+        // Starting to hear begins afresh: nothing heard or spoken before this call counts.
+        io.hearing.setMuted(true);
+        await io.hearing.start(audioStream);
 
         // Call personas: the opening comes from the call brain (a start turn).
         if (isCallPersona(configRef.current.persona)) {
           clockRef.current = emptyCallClock();
           setCallSeconds(0);
           strikesRef.current = { rude: 0, breakCharacter: 0 };
-          talksInFlightRef.current = 0;
           isAwaitingSpeechEndRef.current = false;
           endingReasonRef.current = null;
           clearEndingTimer();
           clearConnectionLostTimer();
-          isAnamClosedRef.current = false;
+          isConnectionClosedRef.current = false;
           studentSpeechStartedAtRef.current = null;
           isActiveRef.current = true;
           setStatusText("Persona is greeting you…");
@@ -1185,7 +1137,8 @@ export function useSimulationVoiceSession(
           }
           if (!isOpened) {
             // Nothing is left streaming when the call can't start.
-            void avatar?.endSession();
+            io.hearing.stop();
+            void io.face.end();
             throw new Error("Could not start the call. Reload and try again.");
           }
           return;
@@ -1205,7 +1158,7 @@ export function useSimulationVoiceSession(
         canListenAfterRef.current = Date.now() + SIMULATION_POST_SPEAK_COOLDOWN_MS;
 
         if (!isMicMuted()) {
-          avatar?.setInputMuted(false);
+          io.hearing.setMuted(false);
         }
       } catch (err) {
         console.error(err);
@@ -1216,7 +1169,7 @@ export function useSimulationVoiceSession(
         throw err;
       }
     },
-    [speakPersona, sendCallTurn, clearEndingTimer, clearConnectionLostTimer]
+    [io, speakPersona, sendCallTurn, clearEndingTimer, clearConnectionLostTimer]
   );
 
   const endCall = useCallback((): void => {
@@ -1226,7 +1179,7 @@ export function useSimulationVoiceSession(
       endingReasonRef.current = null;
       clearEndingTimer();
       clearConnectionLostTimer();
-      isAnamClosedRef.current = false;
+      isConnectionClosedRef.current = false;
       isAwaitingSpeechEndRef.current = false;
       studentSpeechStartedAtRef.current = null;
     }
@@ -1234,12 +1187,13 @@ export function useSimulationVoiceSession(
     llmEpochRef.current += 1;
     isSpeakingRef.current = false;
     isProcessingUserRef.current = false;
-    getExtendedAvatar(avatarRef.current)?.stopSpeaking();
+    io.voice.stopAll();
     stopListening();
-    void getExtendedAvatar(avatarRef.current)?.endSession();
-  }, [stopListening, updateClock, clearEndingTimer, clearConnectionLostTimer]);
+    io.hearing.stop();
+    void io.face.end();
+  }, [io, stopListening, updateClock, clearEndingTimer, clearConnectionLostTimer]);
 
-  /** The persona's closing reply has been spoken (`how`, for the log): stop the avatar, then end the call with its reason. */
+  /** The persona's closing reply has been spoken (`how`, for the log): end the session, then end the call with its reason. */
   const completePersonaEnding = useCallback((how: EndingFinish): void => {
     const endReason = endingReasonRef.current;
     if (endReason === null) {
@@ -1254,7 +1208,7 @@ export function useSimulationVoiceSession(
 
   /**
    * The connection stayed lost (`why`, for the log): the call ends now with
-   * "connection_lost", once: endCall stops the Anam session if it can still be reached, and
+   * "connection_lost", once: endCall ends the call I/O's session if it can still be reached, and
    * onCallEnd saves the call as the end-call button does. An ending under way finishes with
    * its own reason instead. Nothing once the call has ended.
    */
@@ -1281,8 +1235,8 @@ export function useSimulationVoiceSession(
     if (audioStream.getAudioTracks().length === 0) {
       return;
     }
-    void getExtendedAvatar(avatarRef.current)?.updateInputStream(audioStream);
-  }, []);
+    io.hearing.replaceInput(audioStream);
+  }, [io]);
 
   // Call personas: a muted stretch begins (muted time counts as silence; the mute reminder comes first).
   // An open speech pause ends at once, so the reminder counts from the mute.
@@ -1290,7 +1244,7 @@ export function useSimulationVoiceSession(
     if (configRef.current.isMutedRef) {
       configRef.current.isMutedRef.current = true;
     }
-    getExtendedAvatar(avatarRef.current)?.setInputMuted(true);
+    io.hearing.setMuted(true);
     if (isCallPersona(configRef.current.persona)) {
       const at = Date.now();
       const wasPaused = clockRef.current.silencePausedAt !== null;
@@ -1300,20 +1254,20 @@ export function useSimulationVoiceSession(
         console.info(`[call] mic muted: silence resumed at ${silenceSecondsAt(clockRef.current, at)} s`);
       }
     }
-  }, [updateClock]);
+  }, [io, updateClock]);
 
-  // Anam's input mute on the current stream: no new stream, so the lobby's echo-cancelled mic carries on.
+  // The hearing's own mute on the current stream: no new stream, so the lobby's echo-cancelled mic carries on.
   // Call personas: the muted stretch ends (nothing else resets), and words queued before the mute go.
   const resumeMic = useCallback((): void => {
     if (configRef.current.isMutedRef) {
       configRef.current.isMutedRef.current = false;
     }
-    getExtendedAvatar(avatarRef.current)?.setInputMuted(false);
+    io.hearing.setMuted(false);
     if (isCallPersona(configRef.current.persona)) {
       updateClock(clockAfterMicUnmuted);
       scheduleFlushPending();
     }
-  }, [updateClock, scheduleFlushPending]);
+  }, [io, updateClock, scheduleFlushPending]);
 
   const getPendingEndReason = useCallback((): CallEndReason | null => endingReasonRef.current, []);
 

@@ -112,7 +112,7 @@ export function useTempoCallSession<PersonaRole extends string>({
     persona,
     isMutedRef,
     attemptId,
-    anamStage,
+    sessionStage: anamStage,
     // The brain ended the call and the persona's reply has been spoken: end it as the button does.
     onCallEnd: (endReason) => handleEndCallRef.current(endReason),
   });
