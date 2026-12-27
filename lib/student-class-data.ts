@@ -140,7 +140,7 @@ export async function loadStudentClassDetail(
         id, title, description,
         persona_name, persona_role,
         product_context, is_published,
-        persona_system_prompt, simli_face_id, teacher_id, created_at
+        persona_system_prompt, teacher_id, created_at
       )
     `
     )

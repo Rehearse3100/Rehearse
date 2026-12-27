@@ -9,23 +9,21 @@ Reference this file for all changes to the Rehearse codebase.
 
 ## What this app is
 
-Next.js App Router product for sales-roleplay simulations. Students run class-assigned simulations; professors manage classes and content. The shipped simulation today is **Tempo** (Prospecting → Discovery → Presentation → Objection Handling → Negotiation). A parallel **legacy** stage runner exists so professors can build future non-Tempo simulations — it is not dead code.
+Next.js App Router product for sales-roleplay simulations. Students run class-assigned simulations; professors manage classes and content. The only simulation is **Tempo** (Prospecting → Discovery → Presentation → Objection Handling → Negotiation).
 
 ## Folder structure (core)
 
 ```
 Rehearse/
 ├── app/
-│   ├── api/                    # Route handlers (student/, professor/, chat, score, tts)
+│   ├── api/                    # Route handlers (student/, professor/, chat)
 │   ├── student/                # Student UI (dashboard, classes, simulation/[id])
 │   ├── (teacher)/teacher/      # Professor UI
 │   └── …                       # Auth/join pages
 ├── components/
 │   ├── call/                   # Live Anam call shell (do not casually refactor)
-│   ├── stages/                 # Legacy generic stage tree (future simulations)
 │   ├── tempo/                  # Tempo-specific stages, lobbies, CRM UI
-│   ├── Avatar.tsx              # Anam WebRTC surface (preserve AvatarRef)
-│   └── SimulationRunner.tsx    # Legacy multi-stage runner
+│   └── Avatar.tsx              # Anam WebRTC surface (preserve AvatarRef)
 ├── hooks/                      # Stage + voice orchestration
 ├── lib/                        # Domain logic + helpers (see Types / Helpers)
 │   ├── constants.ts            # Business constants
@@ -50,7 +48,7 @@ These are the rules most often violated — treat them as hard constraints.
 3. **No AI where deterministic logic works** — Gates, scoring, ICP checks, badge rules, and directory filters stay deterministic.
 4. **AI must not leak the answer** — AI surfaces must never reveal, rank, or imply the correct answer. The deliberate exception is the student-authored Prospecting Step 3 agent, which ranks by the student's own criteria and must never see the answer key.
 5. **Hidden layer stays server-side** — Answer-key and hidden-layer fields never reach any client payload or any AI prompt.
-6. **Legacy simulation foundation is intentional** — `components/stages/`, `components/call/`, `SimulationRunner`, `AvatarCallStage`, and `PhoneCallStage` support future non-Tempo simulations. Do not delete or "consolidate away."
+6. **Tempo is the only simulation** — the legacy stage runner and its phone-call stages are gone (the git tag `archived-anam-version` has them). Do not rebuild them.
 7. **Secrets stay server-side** — Never put secrets in `NEXT_PUBLIC_*`. Client code never reads `process.env` for a non-public variable; server code passes values down as data.
 8. **API errors are wrapped** — Every API route uses try/catch and never returns raw errors, stacks, or internal details to the client.
 9. **Third-party shapes are verified** — Confirm Anam, OpenAI, ElevenLabs, Deepgram, Supabase, etc. against current docs; never assume from memory.
@@ -85,8 +83,8 @@ Shared helpers live in focused modules under `lib/`, for example:
 - `lib/constants.ts` — business constants
 - `lib/api-auth.ts`, `lib/auth-helpers.ts`, `lib/student-session.ts` — auth/session
 - `lib/supabase/server.ts`, `lib/supabase/client.ts` — Supabase clients
-- `lib/audio.ts`, `lib/audio-playback.ts`, `lib/deepgram.ts` — media/STT helpers
-- `lib/scoring.ts`, `lib/stages.ts`, `lib/persona.ts` — legacy/generic simulation helpers
+- `lib/audio-playback.ts` — call audio helper
+- `lib/stages.ts`, `lib/persona.ts` — stage order and persona helpers
 - `lib/tempo-*.ts` — Tempo domain logic
 
 Prefer a named module over a catch-all utils file.
@@ -135,7 +133,6 @@ Put **business values** in `lib/constants.ts` (or a domain constants export): du
 
 Remove commented-out blocks, unused imports, and verified-orphan files — but do not delete:
 
-- Legacy foundation (`components/stages/`, `SimulationRunner`, call stages)
 - Deliberately kept Tempo helpers (e.g. Prospecting directory/chat modules kept for future use)
 - Archived docs/SQL (move to `archive/`, never delete)
 
@@ -149,11 +146,11 @@ Remove commented-out blocks, unused imports, and verified-orphan files — but d
 
 - Do not commit `.env.local` or secrets.
 - Do not rename or remove `AvatarRef`.
-- Do not change `/api/chat` or `/api/tts` paths without an explicit product decision.
+- Do not change the `/api/chat` path without an explicit product decision.
 - Do not run ad-hoc SQL against the live Supabase project from cleanup/chores; update `FULL-SETUP.sql` instead.
 - Do not modify Prospecting gate conditions, badge logic, or scoring logic unless the task explicitly requires it.
 - Run `npm run build` with zero errors before commit/deploy.
 
 ## Env template
 
-See `.env.example` for OpenAI, ElevenLabs, Deepgram (`NEXT_PUBLIC_DEEPGRAM_API_KEY`), Anam (`ANAM_API_KEY` — server only), Supabase, and `STUDENT_SESSION_SECRET`.
+See `.env.example` for OpenAI, Anam (`ANAM_API_KEY` — server only), Supabase, and `STUDENT_SESSION_SECRET`.

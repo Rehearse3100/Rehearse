@@ -42,7 +42,6 @@ export type Simulation = {
   persona_role: string;
   persona_system_prompt: string;
   product_context: string;
-  simli_face_id: string;
   is_published: boolean;
   created_at: string;
 };
@@ -184,47 +183,6 @@ export type ChatMessage = {
   content: string;
 };
 
-export type LipSyncTiming = {
-  words: string[];
-  wtimes: number[];
-  wdurations: number[];
-  chars: string[];
-  ctimes: number[];
-  cdurations: number[];
-};
-
-/** Flags on each Deepgram transcript WebSocket message. */
-export type DeepgramTranscriptMeta = {
-  isFinal: boolean;
-  isSpeechFinal: boolean;
-};
-
-export interface DeepgramConnection {
-  send: (data: Blob | ArrayBuffer) => void;
-  close: () => void;
-  getReadyState: () => number;
-  onTranscript: (callback: (transcript: string, meta: DeepgramTranscriptMeta) => void) => void;
-  onOpen: (callback: () => void) => void;
-  onClose: (callback: () => void) => void;
-  onError: (callback: (error: Event) => void) => void;
-}
-
-export type DeepgramStreamOptions = {
-  model?: string;
-  language?: string;
-  smart_format?: boolean;
-  interim_results?: boolean;
-  utterance_end_ms?: number;
-  vad_events?: boolean;
-  endpointing?: number;
-};
-
-export type ElevenLabsAlignment = {
-  characters?: string[];
-  character_start_times_seconds?: number[];
-  character_end_times_seconds?: number[];
-};
-
 /**
  * POST /api/chat body: a persona key (lib/chat-personas.ts), never a prompt — the
  * server builds it. stage: the legacy call stage, for persona "simulation".
@@ -235,63 +193,6 @@ export type ChatRequestBody = {
   stage?: unknown;
   messages?: unknown;
   newMessage: string;
-};
-
-export type TtsRequestBody = {
-  text: string;
-};
-
-export type TtsResponseBody = {
-  audioBase64?: string;
-  words: string[];
-  wtimes: number[];
-  wdurations: number[];
-  chars: string[];
-  ctimes: number[];
-  cdurations: number[];
-};
-
-export type LeadGenAnswers = {
-  fit: string;
-  painPoints: string;
-  openingApproach: string;
-};
-
-export type SimulationContext = {
-  personaName: string;
-  personaRole: string;
-  personaSystemPrompt: string;
-  productContext: string;
-  productName?: string;
-};
-
-/** Inputs for building a stage-specific GPT scoring prompt. */
-export type ScoringContext = {
-  stage: SimulationStage;
-  personaName: string;
-  personaRole: string;
-  productName: string;
-  productContext: string;
-  transcript?: string;
-  pitchText?: string;
-  studentAnswers?: string;
-  leadGenAnswers?: LeadGenAnswers;
-  priorStagesSummary?: string;
-};
-
-export type ScoreRequestBody = {
-  stage: SimulationStage;
-  transcript?: string;
-  pitchText?: string;
-  studentAnswers?: LeadGenAnswers;
-  simulationContext: SimulationContext;
-  runningTotalScore?: number;
-  priorStagesSummary?: string;
-};
-
-export type ScoreResponseBody = {
-  score: number;
-  feedback: string;
 };
 
 export type StageProgressItem = {

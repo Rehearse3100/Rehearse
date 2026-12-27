@@ -1,19 +1,16 @@
 /**
- * chat-tts-score-routes.test.ts
- * The closed routes: POST /api/chat (signed-in students, their own attempt, a persona
+ * chat-route.test.ts
+ * The closed route POST /api/chat (signed-in students, their own attempt, a persona
  * key instead of a prompt, the server-built system prompt byte-for-byte as before,
  * history cleaned and capped; the live call personas, Dana and Dr. Kim, get 400 since
- * they use /api/student/call-turn), POST /api/tts (sign-in, 1,000-character cap) and POST
- * /api/score (sign-in, length caps). Sign-in, the database, OpenAI and ElevenLabs are
- * all mocked; nothing leaves the machine.
+ * they use /api/student/call-turn). Sign-in, the database and OpenAI are all mocked;
+ * nothing leaves the machine.
  */
 
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as chatPost } from "@/app/api/chat/route";
-import { POST as scorePost } from "@/app/api/score/route";
-import { POST as ttsPost } from "@/app/api/tts/route";
 import { cleanChatHistory } from "@/lib/chat-history";
 import { OBJECTIONS_COUNT } from "@/lib/constants";
 import { buildVoiceSystemPrompt } from "@/lib/persona-voice";
@@ -98,8 +95,6 @@ beforeEach(() => {
   state.attempt = { id: "attempt-1", simulation_id: "sim-1" };
   state.pitch = { transcript: "Our ovens cut energy use by a third." };
   vi.stubEnv("OPENAI_API_KEY", "test-key");
-  vi.stubEnv("ELEVENLABS_VOICE_ID", "voice-1");
-  vi.stubEnv("ELEVENLABS_API_KEY", "test-key");
 });
 
 describe("POST /api/chat", () => {
@@ -221,61 +216,5 @@ describe("POST /api/chat", () => {
     expect(text).not.toContain("secret");
     expect(logged).toHaveBeenCalledWith("Chat route error:", failure);
     logged.mockRestore();
-  });
-});
-
-describe("POST /api/tts", () => {
-  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ audio_base64: "AAAA", alignment: null }), { status: 200 }));
-
-  beforeEach(() => {
-    fetchMock.mockClear();
-    vi.stubGlobal("fetch", fetchMock);
-  });
-
-  it("401 without a signed-in student; the paid service is never called", async () => {
-    state.auth.mockResolvedValueOnce(signedOut());
-    expect((await ttsPost(request({ text: "Hello" }))).status).toBe(401);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("text up to 1,000 characters is spoken; longer → 400 with no call", async () => {
-    expect((await ttsPost(request({ text: "a".repeat(1_000) }))).status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((await ttsPost(request({ text: "a".repeat(1_001) }))).status).toBe(400);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("POST /api/score", () => {
-  const body = {
-    stage: "discovery",
-    transcript: "Student: Hi.\nPat: Hello.",
-    simulationContext: {
-      personaName: "Pat",
-      personaRole: "Owner",
-      personaSystemPrompt: "ignored by the server",
-      productContext: "Ovens",
-      productName: "Bake Pro",
-    },
-  };
-
-  beforeEach(() => {
-    state.create.mockResolvedValue({ choices: [{ message: { content: JSON.stringify({ score: 7, feedback: "Good." }) } }] });
-  });
-
-  it("401 without a signed-in student; nothing is scored", async () => {
-    state.auth.mockResolvedValueOnce(signedOut());
-    expect((await scorePost(request(body))).status).toBe(401);
-    expect(state.create).not.toHaveBeenCalled();
-  });
-
-  it("scores within the caps; a 40,001-character transcript or a 501-character name → 400 with no call", async () => {
-    expect((await scorePost(request(body))).status).toBe(200);
-    expect(state.create).toHaveBeenCalledTimes(1);
-    expect((await scorePost(request({ ...body, transcript: "a".repeat(40_001) }))).status).toBe(400);
-    expect(
-      (await scorePost(request({ ...body, simulationContext: { ...body.simulationContext, personaName: "a".repeat(501) } }))).status
-    ).toBe(400);
-    expect(state.create).toHaveBeenCalledTimes(1);
   });
 });

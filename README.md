@@ -8,7 +8,7 @@ Rehearse is a full-stack sales training app. Students complete a 5-stage Tempo s
 - **Supabase** — Postgres + Auth
 - **Anam** — WebRTC avatar for Discovery and Objection Handling (`Avatar.tsx`)
 - **OpenAI GPT-4o** — Persona replies + stage scoring
-- Prospecting is structured/text — no voice stack. The legacy phone path (ElevenLabs + Deepgram via `/api/tts`) is dormant; see `docs/legacy-simulation-path-status.md`.
+- Prospecting is structured/text — no voice stack.
 
 ## Setup
 

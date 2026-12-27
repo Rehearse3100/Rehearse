@@ -5,7 +5,7 @@
  * already completed; the local test bypass skips that check); the body is the call brain's
  * turn plus attemptId; the response is { reply, endCall?: true, label? }; no error carries
  * OpenAI's or Supabase's text. Sign-in, the database and OpenAI are mocked (as in
- * tests/chat-tts-score-routes.test.ts); nothing leaves the machine.
+ * tests/chat-route.test.ts); nothing leaves the machine.
  */
 
 import { NextResponse } from "next/server";

@@ -60,33 +60,3 @@ function requestBadgeGrading(attemptId: string, stage: SimulationStage): void {
     // fetch threw synchronously; the results page finishes any pending grading.
   }
 }
-
-/**
- * Fetches score for a stage via /api/score.
- */
-export async function fetchStageScore(payload: {
-  stage: SimulationStage;
-  transcript?: string;
-  pitchText?: string;
-  studentAnswers?: { fit: string; painPoints: string; openingApproach: string };
-  priorStagesSummary?: string;
-  simulationContext: {
-    personaName: string;
-    personaRole: string;
-    personaSystemPrompt: string;
-    productContext: string;
-    productName?: string;
-  };
-  runningTotalScore?: number;
-}): Promise<{ score: number; feedback: string }> {
-  const res = await fetch("/api/score", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? "Scoring failed");
-  }
-  return res.json() as Promise<{ score: number; feedback: string }>;
-}

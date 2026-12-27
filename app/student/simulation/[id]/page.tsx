@@ -1,16 +1,15 @@
 /**
  * simulation/[id]/page.tsx — student
- * Starts or resumes an attempt and renders SimulationRunner.
+ * Starts or resumes a Tempo attempt and renders its stage. Any other simulation is not found.
  */
 
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { CrmAccess } from "@/components/crm/CrmOverlay";
 import { DiscoveryStage } from "@/components/tempo/stages/DiscoveryStage";
 import { NegotiationStage } from "@/components/tempo/stages/NegotiationStage";
 import { ObjectionHandlingStage } from "@/components/tempo/stages/ObjectionHandlingStage";
 import { PresentationStage } from "@/components/tempo/stages/PresentationStage";
 import { ProspectingWizard } from "@/components/tempo/stages/ProspectingWizard";
-import { SimulationRunner } from "@/components/SimulationRunner";
 import { ATTEMPT_STATUS, DEFAULT_CLASS_ID } from "@/lib/constants";
 import { pickPreferredInProgressAttempt } from "@/lib/attempt-progress";
 import { isIcpNoteSeen } from "@/lib/icp-note";
@@ -67,7 +66,6 @@ export default async function StudentSimulationPage({
   // otherwise the in-progress search.
   const [
     { data: enrollment },
-    { data: classRow },
     { data: assignment },
     attemptByIdResult,
     inProgressRows,
@@ -78,7 +76,6 @@ export default async function StudentSimulationPage({
       .eq("student_id", session.studentId)
       .eq("class_id", classId)
       .single(),
-    supabase.from("classes").select("name").eq("id", classId).single(),
     supabase
       .from("class_simulations")
       .select(
@@ -111,6 +108,13 @@ export default async function StudentSimulationPage({
 
   if (!simulation || !simulation.is_published) {
     redirect("/student/dashboard");
+  }
+
+  // Tempo is the only simulation: any other one is not found.
+  const isTempoDefault =
+    classId === DEFAULT_CLASS_ID && isTempoDefaultSimulation(simulation.id, simulation.title);
+  if (!isTempoDefault) {
+    notFound();
   }
 
   let attempt: Attempt | null = null;
@@ -160,8 +164,6 @@ export default async function StudentSimulationPage({
     redirect(`/student/simulation/${params.id}/complete?attempt=${attempt.id}`);
   }
 
-  const isTempoDefault =
-    classId === DEFAULT_CLASS_ID && isTempoDefaultSimulation(simulation.id, simulation.title);
   // Local-dev Tempo gate bypass (all 5 stages) — single helper, pass as prop.
   // Never NEXT_PUBLIC_; client code must never read this env var.
   const testBypass = isGateBypassEnabled();
@@ -340,19 +342,11 @@ export default async function StudentSimulationPage({
       />
     );
   } else {
-    stageView = (
-      <SimulationRunner
-        simulation={simulation}
-        attempt={attempt}
-        stageScores={scores}
-        classId={classId}
-        className={classRow?.name}
-      />
-    );
-  }
-
-  if (!isTempoDefault) {
-    return stageView;
+    console.error("[student/simulation] Tempo attempt matched no stage view:", {
+      attemptId: attempt.id,
+      currentStage: attempt.current_stage,
+    });
+    notFound();
   }
 
   return (
