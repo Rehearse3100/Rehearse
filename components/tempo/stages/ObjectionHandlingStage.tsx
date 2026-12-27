@@ -28,6 +28,7 @@ import { ObjectionHandlingTopBar } from "@/components/tempo/stages/ObjectionHand
 import { resumePlaybackContext } from "@/lib/audio-playback";
 import { completeStage } from "@/lib/attempt-actions";
 import type { CallSessionEndReason } from "@/lib/call-config";
+import type { CallIOProvider } from "@/lib/call-io-provider";
 import {
   EMPTY_TRACKER,
   type ObjectionHandlingPhase,
@@ -49,6 +50,8 @@ type ObjectionHandlingStageProps = {
   referenceLibrary: ReferenceLibraryData;
   /** Server page boolean from TEMPO_TEST_BYPASS_GATES — never from client env. */
   testBypass?: boolean;
+  /** Which call I/O the live call runs on: the server page's choice (testers only), passed down to the call. */
+  callIOProvider?: CallIOProvider;
   /** This stage's manager handoff (from the server page; the messages are server only, lib/server/tempo-handoffs.ts). */
   handoffMessage: string;
   /** The next stage's brief, shown in the end-of-stage handoff (from the server page). */
@@ -65,6 +68,7 @@ export function ObjectionHandlingStage({
   simulationTitle,
   referenceLibrary,
   testBypass = false,
+  callIOProvider,
   handoffMessage,
   nextHandoffMessage,
 }: ObjectionHandlingStageProps): React.ReactElement {
@@ -200,6 +204,7 @@ export function ObjectionHandlingStage({
             (phase === "connecting" || phase === "active") && audioStream ? (
                 <ObjectionHandlingCallSession
                   attemptId={attemptId}
+                  callIOProvider={callIOProvider}
                   audioStream={audioStream}
                 videoStream={videoStream}
                 onActive={handleCallActive}

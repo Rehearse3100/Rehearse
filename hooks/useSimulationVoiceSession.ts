@@ -99,7 +99,7 @@ import {
   type TurnSource,
 } from "@/lib/call-clock";
 import type { CallIO, CallIOStage, Speech } from "@/lib/call-io";
-import { createCallIO } from "@/lib/call-io-provider";
+import { createCallIO, type CallIOProvider } from "@/lib/call-io-provider";
 import type { ChatPersona, LegacyChatStage } from "@/lib/chat-personas";
 import { SIMULATION_POST_SPEAK_COOLDOWN_MS } from "@/lib/constants";
 import { buildDefaultOpeningGreeting } from "@/lib/persona";
@@ -117,6 +117,11 @@ export type SimulationVoiceConfig = {
   attemptId: string;
   /** The call stage whose face and voice the session uses. */
   sessionStage: CallIOStage;
+  /**
+   * Which call I/O this call is built on: the server page's choice, passed down (testers
+   * only). Left out, it is the live call's own. Read once, when the call I/O is built.
+   */
+  callIOProvider?: CallIOProvider;
   /**
    * Call personas only: the brain ended the call (endCall), called once the reply has been
    * spoken and the session has ended; or the call ended locally ("backstop",
@@ -196,7 +201,7 @@ export function useSimulationVoiceSession(
    */
   const ioRef = useRef<CallIO | null>(null);
   if (ioRef.current === null) {
-    ioRef.current = createCallIO({ surface: avatarRef, isActive: () => isActiveRef.current });
+    ioRef.current = createCallIO({ surface: avatarRef, isActive: () => isActiveRef.current }, config.callIOProvider);
   }
   const io = ioRef.current;
 

@@ -73,6 +73,30 @@ Auto-fill **never overwrites** non-empty student text.
 
 When the server page passes `testBypass={true}`, every Tempo stage shows a persistent amber banner: **TEST MODE: gates bypassed**.
 
+## Voice-only test call (`?callio=split`)
+
+With the bypass on, adding `callio=split` to the simulation page's address runs the
+Discovery and Objection Handling calls on the separate call I/O plugs instead of Anam:
+Deepgram hears, ElevenLabs speaks, and there is no avatar (the call screen shows the
+persona's initials and "Voice only (test)"). Combine it with a stage jump, for example
+`?teststage=discovery&callio=split`.
+
+- **Decided on the server.** `app/student/simulation/[id]/page.tsx` calls
+  `testCallIOProvider(testBypass, searchParams.callio)` (`lib/tempo-test-bypass.ts`) and
+  passes the answer down as the `callIOProvider` prop: stage component, call session,
+  `useTempoCallSession`, the voice hook, `createCallIO`. With the bypass off the parameter
+  is ignored and every call runs on Anam.
+- **The routes are closed without the bypass.** `POST /api/student/call-hearing-pass` and
+  `POST /api/student/call-speech` answer 404 unless the bypass is on, whatever the request.
+- **Needs five local variables** (names in `.env.example`, values in `.env.local` only):
+  `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID_DISCOVERY`,
+  `ELEVENLABS_VOICE_ID_OBJECTIONS`, and optionally `ELEVENLABS_MODEL_ID`. Restart the dev
+  server after adding them.
+- **In the browser console**, each reply logs one `[call-io] turn:` line with the time from
+  the student's end of turn to the reply's text and to its first sound.
+
+Design and what was confirmed in the vendors' documentation: `docs/call-io-split-design.md`.
+
 ## Related
 
 `?teststage=` (`hasTestStageJump`) is a separate stage-jump helper and is **not** reused by this bypass.

@@ -8,6 +8,7 @@
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { CallIOProvider } from "@/lib/call-io-provider";
 import {
   CRM_ACCOUNT_FIELD_SCHEMA,
   emptyAccountFields,
@@ -28,6 +29,20 @@ const CORRECT_CONTACT = "Dana Reyes";
  */
 export function isGateBypassEnabled(): boolean {
   return process.env.TEMPO_TEST_BYPASS_GATES === "true";
+}
+
+/**
+ * Which call I/O a live call's page uses. The separate plugs ("split": a voice-only call
+ * for testers) only when the bypass is on and the page's address asks for them
+ * (?callio=split); otherwise the live call's own ("anam"), whatever the address says. The
+ * server page decides with this and passes the answer down as a prop; the browser alone
+ * cannot switch.
+ * @param isBypassOn - isGateBypassEnabled(), read on the server
+ * @param requested - The page's `callio` search parameter, if any
+ * @returns The provider for lib/call-io-provider.ts's createCallIO
+ */
+export function testCallIOProvider(isBypassOn: boolean, requested: string | undefined): CallIOProvider {
+  return isBypassOn && requested?.trim() === "split" ? "split" : "anam";
 }
 
 /** ICP placeholders — satisfy isIcpDefinitionComplete when fields are empty. */

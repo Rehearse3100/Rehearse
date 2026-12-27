@@ -1,0 +1,306 @@
+/**
+ * call-io-routes.test.ts
+ * The separate call I/O's two routes, POST /api/student/call-hearing-pass and POST
+ * /api/student/call-speech, and the checks they share (lib/server/call-io-access.ts):
+ * signed out is 401; with the test bypass flag off both are 404 before anything is read;
+ * a bad body is 400; an attempt that isn't the student's, or isn't Tempo's, is 404; and no
+ * refusal reaches a vendor. The pass route returns Deepgram's short-lived token and never
+ * the key; the speech route streams ElevenLabs' sound through and never returns the key,
+ * the voice id or the model. A vendor's failure is logged on the server and answered with
+ * a generic message. Sign-in, the database and both vendors (fetch) are mocked; nothing
+ * leaves the machine.
+ */
+
+import { NextResponse } from "next/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { POST as hearingPassPost } from "@/app/api/student/call-hearing-pass/route";
+import { POST as speechPost } from "@/app/api/student/call-speech/route";
+import { TEMPO_SIMULATION_ID } from "@/lib/constants";
+
+const DEEPGRAM_KEY = "dg-secret-key";
+const ELEVENLABS_KEY = "el-secret-key";
+
+const state = vi.hoisted(() => ({
+  auth: vi.fn(),
+  attempt: null as Record<string, unknown> | null,
+  attemptError: null as Record<string, unknown> | null,
+  queries: [] as Array<{ table: string; eqs: Array<[string, unknown]> }>,
+}));
+
+vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
+
+vi.mock("@/lib/supabase/server", () => ({
+  createServiceClient: () => ({
+    from(table: string) {
+      const query = { table, eqs: [] as Array<[string, unknown]> };
+      state.queries.push(query);
+      const builder = {
+        select: () => builder,
+        eq(column: string, value: unknown) {
+          query.eqs.push([column, value]);
+          return builder;
+        },
+        maybeSingle: async () => ({ data: state.attempt, error: state.attemptError }),
+      };
+      return builder;
+    },
+  }),
+}));
+
+const fetchMock = vi.fn();
+
+function request(path: string, body: unknown): Request {
+  return new Request(`http://x/api/student/${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+const hearingPass = (body: unknown = { attemptId: "attempt-1", stage: "discovery" }): Promise<Response> =>
+  hearingPassPost(request("call-hearing-pass", body));
+
+const speech = (body: unknown = { attemptId: "attempt-1", stage: "discovery", text: "Thanks for calling." }): Promise<Response> =>
+  speechPost(request("call-speech", body));
+
+/** Both routes, for the checks they share. */
+const ROUTES: Array<[string, (body?: unknown) => Promise<Response>]> = [
+  ["call-hearing-pass", hearingPass],
+  ["call-speech", speech],
+];
+
+/** The one request the route made to a vendor. */
+function vendorCall(): { url: string; init: RequestInit } {
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+  return { url, init };
+}
+
+/** A stream of sound in two chunks, as a vendor would send it. */
+function soundResponse(): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 0, 2, 0]));
+      controller.enqueue(new Uint8Array([3, 0]));
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200 });
+}
+
+let errorLog: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  state.auth.mockReset();
+  state.auth.mockResolvedValue({ ok: true, session: { studentId: "student-1" } });
+  state.attempt = { id: "attempt-1", simulation_id: TEMPO_SIMULATION_ID };
+  state.attemptError = null;
+  state.queries = [];
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
+  vi.stubEnv("DEEPGRAM_API_KEY", DEEPGRAM_KEY);
+  vi.stubEnv("ELEVENLABS_API_KEY", ELEVENLABS_KEY);
+  vi.stubEnv("ELEVENLABS_VOICE_ID_DISCOVERY", "voice-dana");
+  vi.stubEnv("ELEVENLABS_VOICE_ID_OBJECTIONS", "voice-kim");
+  vi.stubEnv("ELEVENLABS_MODEL_ID", "");
+  // Silenced, and cleared so each test sees only its own log lines.
+  errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  errorLog.mockClear();
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+// ── The shared checks ───
+
+describe.each(ROUTES)("POST /api/student/%s: the shared checks", (_name, call) => {
+  it("401 signed out, before anything is read", async () => {
+    state.auth.mockResolvedValueOnce({
+      ok: false,
+      response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    });
+    const res = await call();
+    expect(res.status).toBe(401);
+    expect(state.queries).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["false", "", "TRUE", "1"])("404 with the test bypass flag %j, whatever the request", async (flag) => {
+    vi.stubEnv("TEMPO_TEST_BYPASS_GATES", flag);
+    for (const body of [undefined, { stage: "discovery" }, "not json"]) {
+      const res = await call(body);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: "Not found." });
+    }
+    expect(state.queries).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("400 for a body with no attempt, a stage that isn't a call stage, or not JSON", async () => {
+    for (const body of [
+      { stage: "discovery", text: "Hi." },
+      { attemptId: "  ", stage: "discovery", text: "Hi." },
+      { attemptId: "attempt-1", text: "Hi." },
+      { attemptId: "attempt-1", stage: "presentation", text: "Hi." },
+      ["attempt-1"],
+      "not json",
+    ]) {
+      expect((await call(body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(state.queries).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("404 for an attempt that isn't the student's own", async () => {
+    state.attempt = null;
+    const res = await call({ attemptId: "someone-elses", stage: "discovery", text: "Hi." });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Attempt not found." });
+    expect(state.queries).toEqual([{ table: "attempts", eqs: [["id", "someone-elses"], ["student_id", "student-1"]] }]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("404 for an attempt that isn't Tempo's, or when the lookup fails (the error stays in the log)", async () => {
+    state.attempt = { id: "attempt-1", simulation_id: "another-simulation" };
+    expect((await call()).status).toBe(404);
+
+    state.attempt = null;
+    state.attemptError = { message: "relation attempts does not exist" };
+    const res = await call();
+    expect(res.status).toBe(404);
+    expect(JSON.stringify(await res.json())).not.toContain("relation");
+    expect(errorLog).toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// ── The hearing pass ───
+
+describe("POST /api/student/call-hearing-pass", () => {
+  it("asks Deepgram for a 30-second token with the server's key, and returns the token only", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ access_token: "jwt-1", expires_in: 30 }), { status: 200 }));
+    const res = await hearingPass();
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({ token: "jwt-1", expiresInSeconds: 30 });
+    expect(text).not.toContain(DEEPGRAM_KEY);
+
+    const { url, init } = vendorCall();
+    expect(url).toBe("https://api.deepgram.com/v1/auth/grant");
+    expect(init.method).toBe("POST");
+    expect((init.headers as Record<string, string>).Authorization).toBe(`Token ${DEEPGRAM_KEY}`);
+    expect(JSON.parse(String(init.body))).toEqual({ ttl_seconds: 30 });
+  });
+
+  it("Deepgram refusing, or answering with no token: 502 with a generic message, the details in the log", async () => {
+    fetchMock.mockResolvedValueOnce(new Response(`{"err_code":"FORBIDDEN","err_msg":"Insufficient permissions for ${DEEPGRAM_KEY}."}`, { status: 403 }));
+    const refused = await hearingPass();
+    expect(refused.status).toBe(502);
+    const refusedText = await refused.text();
+    expect(JSON.parse(refusedText)).toEqual({ error: "Could not start the call's hearing." });
+    expect(refusedText).not.toMatch(/FORBIDDEN|Insufficient|dg-secret/);
+    expect(errorLog).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    const empty = await hearingPass();
+    expect(empty.status).toBe(502);
+    expect(await empty.json()).toEqual({ error: "Could not start the call's hearing." });
+  });
+
+  it("no key on the server, or Deepgram unreachable: 500 with a generic message", async () => {
+    vi.stubEnv("DEEPGRAM_API_KEY", "");
+    const missing = await hearingPass();
+    expect(missing.status).toBe(500);
+    expect(await missing.json()).toEqual({ error: "Could not start the call's hearing." });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    vi.stubEnv("DEEPGRAM_API_KEY", DEEPGRAM_KEY);
+    fetchMock.mockRejectedValueOnce(new Error(`connect ECONNREFUSED with ${DEEPGRAM_KEY}`));
+    const down = await hearingPass();
+    expect(down.status).toBe(500);
+    expect(await down.text()).not.toMatch(/ECONNREFUSED|dg-secret/);
+  });
+});
+
+// ── The speech ───
+
+describe("POST /api/student/call-speech", () => {
+  it("asks ElevenLabs for the text in the stage's voice as 16 kHz PCM, and passes the sound through", async () => {
+    fetchMock.mockResolvedValue(soundResponse());
+    const res = await speech();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(Array.from(new Uint8Array(await res.arrayBuffer()))).toEqual([1, 0, 2, 0, 3, 0]);
+
+    const { url, init } = vendorCall();
+    expect(url).toBe("https://api.elevenlabs.io/v1/text-to-speech/voice-dana/stream?output_format=pcm_16000");
+    expect(init.method).toBe("POST");
+    expect((init.headers as Record<string, string>)["xi-api-key"]).toBe(ELEVENLABS_KEY);
+    expect(JSON.parse(String(init.body))).toEqual({ text: "Thanks for calling.", model_id: "eleven_flash_v2_5" });
+    // The key travels in a header only, never in the address.
+    expect(url).not.toContain(ELEVENLABS_KEY);
+  });
+
+  it("the browser gets sound only: no key, voice id or model in the response", async () => {
+    fetchMock.mockResolvedValue(soundResponse());
+    const res = await speech();
+    const headers = JSON.stringify(Array.from(res.headers.entries()));
+    const body = new TextDecoder().decode(await res.arrayBuffer());
+    for (const secret of [ELEVENLABS_KEY, "voice-dana", "eleven_flash_v2_5"]) {
+      expect(headers).not.toContain(secret);
+      expect(body).not.toContain(secret);
+    }
+  });
+
+  it("the objections stage speaks in its own voice, and another model can be named on the server", async () => {
+    vi.stubEnv("ELEVENLABS_MODEL_ID", "eleven_v4_turbo");
+    fetchMock.mockResolvedValue(soundResponse());
+    await speech({ attemptId: "attempt-1", stage: "objections", text: "  Go on.  " });
+    const { url, init } = vendorCall();
+    expect(url).toBe("https://api.elevenlabs.io/v1/text-to-speech/voice-kim/stream?output_format=pcm_16000");
+    expect(JSON.parse(String(init.body))).toEqual({ text: "Go on.", model_id: "eleven_v4_turbo" });
+  });
+
+  it("400 for no text, or more than 1,000 characters", async () => {
+    for (const text of [undefined, "", "   ", 7, "x".repeat(1_001)]) {
+      const res = await speech({ attemptId: "attempt-1", stage: "discovery", text });
+      expect(res.status, String(text).slice(0, 12)).toBe(400);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValue(soundResponse());
+    expect((await speech({ attemptId: "attempt-1", stage: "discovery", text: "x".repeat(1_000) })).status).toBe(200);
+  });
+
+  it("a voice or key missing on the server: 500 with a generic message, the variable's name in the log only", async () => {
+    vi.stubEnv("ELEVENLABS_VOICE_ID_DISCOVERY", "");
+    const res = await speech();
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({ error: "Could not speak the reply." });
+    expect(text).not.toContain("ELEVENLABS");
+    expect(String(errorLog.mock.calls[0]?.[0])).toContain("ELEVENLABS_VOICE_ID_DISCOVERY");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    vi.stubEnv("ELEVENLABS_API_KEY", "");
+    expect((await speech()).status).toBe(500);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("ElevenLabs refusing or unreachable: a generic message, none of its text", async () => {
+    fetchMock.mockResolvedValueOnce(new Response(`{"detail":{"status":"invalid_api_key","message":"Bad key ${ELEVENLABS_KEY}"}}`, { status: 401 }));
+    const refused = await speech();
+    expect(refused.status).toBe(502);
+    const refusedText = await refused.text();
+    expect(JSON.parse(refusedText)).toEqual({ error: "Could not speak the reply." });
+    expect(refusedText).not.toMatch(/invalid_api_key|el-secret/);
+
+    fetchMock.mockRejectedValueOnce(new Error("getaddrinfo ENOTFOUND"));
+    const down = await speech();
+    expect(down.status).toBe(500);
+    expect(await down.text()).not.toContain("ENOTFOUND");
+  });
+});

@@ -26,6 +26,7 @@ import { useSimulationVoiceSession } from "@/hooks/useSimulationVoiceSession";
 import { resumePlaybackContext } from "@/lib/audio-playback";
 import { formatClock } from "@/lib/call-clock";
 import type { CallPersona, CallSessionEndReason } from "@/lib/call-config";
+import type { CallIOProvider } from "@/lib/call-io-provider";
 import { hasLiveVideoTrack, waitForAvatarReady } from "@/lib/call-media";
 import type { AnamSessionStage } from "@/lib/tempo-anam-config";
 import { parseCallTranscript, type CallTranscriptEntry } from "@/lib/tempo-call-transcript";
@@ -45,6 +46,8 @@ export type TempoCallSessionOptions<PersonaRole extends string> = {
   /** Shown when the avatar doesn't come up. */
   connectErrorMessage: string;
   attemptId: string;
+  /** Which call I/O runs (the server page's choice, testers only); the live call's own when absent. */
+  callIOProvider?: CallIOProvider;
   /** The microphone stream from the lobby (the call's input for the whole call). */
   audioStream: MediaStream;
   videoStream: MediaStream | null;
@@ -83,6 +86,7 @@ export function useTempoCallSession<PersonaRole extends string>({
   personaRole,
   connectErrorMessage,
   attemptId,
+  callIOProvider,
   audioStream,
   videoStream,
   onActive,
@@ -113,6 +117,7 @@ export function useTempoCallSession<PersonaRole extends string>({
     isMutedRef,
     attemptId,
     sessionStage: anamStage,
+    callIOProvider,
     // The brain ended the call and the persona's reply has been spoken: end it as the button does.
     onCallEnd: (endReason) => handleEndCallRef.current(endReason),
   });

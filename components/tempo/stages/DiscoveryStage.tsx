@@ -25,6 +25,7 @@ import { DiscoveryTopBar } from "@/components/tempo/stages/DiscoveryTopBar";
 import { resumePlaybackContext } from "@/lib/audio-playback";
 import { completeStage } from "@/lib/attempt-actions";
 import type { CallSessionEndReason } from "@/lib/call-config";
+import type { CallIOProvider } from "@/lib/call-io-provider";
 import {
   canBeginDiscoveryCall,
   clearDiscoveryPrepFromStorage,
@@ -57,6 +58,8 @@ type DiscoveryStageProps = {
   resetStoredPrep?: boolean;
   /** Server page boolean from TEMPO_TEST_BYPASS_GATES — never from client env. */
   testBypass?: boolean;
+  /** Which call I/O the live call runs on: the server page's choice (testers only), passed down to the call. */
+  callIOProvider?: CallIOProvider;
   /** This stage's manager handoff (from the server page; the messages are server only, lib/server/tempo-handoffs.ts). */
   handoffMessage: string;
   /** The next stage's brief, shown in the end-of-stage handoff (from the server page). */
@@ -75,6 +78,7 @@ export function DiscoveryStage({
   initialShowHandoff = false,
   resetStoredPrep = false,
   testBypass = false,
+  callIOProvider,
   handoffMessage,
   nextHandoffMessage,
 }: DiscoveryStageProps): React.ReactElement {
@@ -276,6 +280,7 @@ export function DiscoveryStage({
               (phase === "connecting" || phase === "active") && audioStream ? (
                 <DiscoveryCallSession
                   attemptId={attemptId}
+                  callIOProvider={callIOProvider}
                   audioStream={audioStream}
                   videoStream={videoStream}
                   onActive={handleCallActive}

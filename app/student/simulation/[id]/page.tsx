@@ -17,14 +17,14 @@ import { stripIcpFromStageData } from "@/lib/tempo-prospecting";
 import { buildReferenceLibrary, type ReferenceLibraryStage } from "@/lib/tempo-reference-library";
 import { TEMPO_HANDOFF_MESSAGES } from "@/lib/server/tempo-handoffs";
 import { isTempoDefaultSimulation } from "@/lib/tempo-simulation";
-import { isGateBypassEnabled } from "@/lib/tempo-test-bypass";
+import { isGateBypassEnabled, testCallIOProvider } from "@/lib/tempo-test-bypass";
 import { getStudentSession } from "@/lib/student-session";
 import { createServiceClient } from "@/lib/supabase/server";
 import type { Attempt, Simulation, StageScore } from "@/types";
 
 type PageProps = {
   params: { id: string };
-  searchParams: { attempt?: string; classId?: string; teststage?: string };
+  searchParams: { attempt?: string; classId?: string; teststage?: string; callio?: string };
 };
 
 /**
@@ -167,6 +167,9 @@ export default async function StudentSimulationPage({
   // Local-dev Tempo gate bypass (all 5 stages) — single helper, pass as prop.
   // Never NEXT_PUBLIC_; client code must never read this env var.
   const testBypass = isGateBypassEnabled();
+  // The live calls' I/O: the separate plugs only for a tester who asks (?callio=split).
+  // Decided here, on the server, and passed down; the browser alone cannot switch.
+  const callIOProvider = testCallIOProvider(testBypass, searchParams.callio);
   // Dev shortcuts for testing individual Tempo stages — exclusive when set, and
   // ignored (as if absent) unless the bypass flag is on.
   const rawTestStage = testBypass ? searchParams.teststage?.trim() ?? "" : "";
@@ -299,6 +302,7 @@ export default async function StudentSimulationPage({
         initialShowHandoff={!discoveryHandoffSeen}
         resetStoredPrep={testStageDiscovery}
         testBypass={testBypass}
+        callIOProvider={callIOProvider}
         handoffMessage={TEMPO_HANDOFF_MESSAGES.discovery}
         nextHandoffMessage={TEMPO_HANDOFF_MESSAGES.presentation}
       />
@@ -325,6 +329,7 @@ export default async function StudentSimulationPage({
         simulationTitle={simulation.title}
         referenceLibrary={referenceLibrary}
         testBypass={testBypass}
+        callIOProvider={callIOProvider}
         handoffMessage={TEMPO_HANDOFF_MESSAGES.objections}
         nextHandoffMessage={TEMPO_HANDOFF_MESSAGES.negotiation}
       />

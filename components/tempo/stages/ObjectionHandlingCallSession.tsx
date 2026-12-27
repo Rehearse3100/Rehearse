@@ -6,23 +6,32 @@
  * shared call brain, the clock, mute and camera, the end) is hooks/useTempoCallSession.ts;
  * this session adds the objection tracker, derived from the transcript live and at the
  * end. The call ends with the brain's endReason, or "student" from the end-call button.
+ *
+ * A tester's voice-only call (callIOProvider "split", the server page's choice) has no
+ * avatar: VoiceOnlyFace takes its place, and no Anam session is created.
  */
 
 "use client";
 
 import { useCallback } from "react";
 import { Avatar } from "@/components/Avatar";
+import { VoiceOnlyFace } from "@/components/call/VoiceOnlyFace";
 import { TempoCallSessionShell } from "@/components/tempo/stages/TempoCallSessionShell";
 import { useTempoCallSession } from "@/hooks/useTempoCallSession";
 import type { CallSessionEndReason } from "@/lib/call-config";
+import type { CallIOProvider } from "@/lib/call-io-provider";
 import {
   deriveObjectionTracker,
   type ObjectionTracker,
   type ObjectionTranscriptEntry,
 } from "@/lib/tempo-objections";
 
+const PERSONA_NAME = "Dr. Saul Kim";
+
 type ObjectionHandlingCallSessionProps = {
   attemptId: string;
+  /** Which call I/O runs (the server page's choice, testers only); the live call's own when absent. */
+  callIOProvider?: CallIOProvider;
   audioStream: MediaStream;
   videoStream: MediaStream | null;
   onActive: () => void;
@@ -44,6 +53,7 @@ type ObjectionHandlingCallSessionProps = {
  */
 export function ObjectionHandlingCallSession({
   attemptId,
+  callIOProvider,
   audioStream,
   videoStream,
   onActive,
@@ -80,6 +90,7 @@ export function ObjectionHandlingCallSession({
     personaRole: "drKim",
     connectErrorMessage: "Could not connect to Dr. Kim. Reload and try again.",
     attemptId,
+    callIOProvider,
     audioStream,
     videoStream,
     onActive,
@@ -93,9 +104,15 @@ export function ObjectionHandlingCallSession({
     <TempoCallSessionShell
       {...call.shell}
       connectingMessage="Connecting to Dr. Saul Kim…"
-      personaName="Dr. Saul Kim"
+      personaName={PERSONA_NAME}
       personaRole="Founder & Owner"
-      avatar={<Avatar ref={call.avatarRef} />}
+      avatar={
+        callIOProvider === "split" ? (
+          <VoiceOnlyFace ref={call.avatarRef} personaName={PERSONA_NAME} />
+        ) : (
+          <Avatar ref={call.avatarRef} />
+        )
+      }
     />
   );
 }

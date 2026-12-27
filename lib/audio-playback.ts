@@ -1,7 +1,8 @@
 /**
  * audio-playback.ts
  * The shared AudioContext for call sound: resumed from a user gesture, so the browser
- * lets the call be heard.
+ * lets the call be heard. The live call's speakers (lib/call-io-voice-only.ts) and its
+ * microphone capture (lib/call-io-mic.ts) run on it.
  */
 
 let sharedContext: AudioContext | null = null;
@@ -17,9 +18,10 @@ export async function resumePlaybackContext(): Promise<void> {
 }
 
 /**
- * Returns or creates a shared AudioContext for TTS playback.
+ * Returns or creates the shared AudioContext for call sound.
+ * @returns The one context (a new one if the last was closed)
  */
-function getPlaybackContext(): AudioContext {
+export function getPlaybackContext(): AudioContext {
   if (!sharedContext || sharedContext.state === "closed") {
     sharedContext = new AudioContext();
   }

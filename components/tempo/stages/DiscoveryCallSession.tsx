@@ -9,18 +9,27 @@
  *
  * Avatar must stay mounted for the whole call (no remount on connect) — remounting
  * tears down the Anam WebRTC session and silences Dana.
+ *
+ * A tester's voice-only call (callIOProvider "split", the server page's choice) has no
+ * avatar: VoiceOnlyFace takes its place, and no Anam session is created.
  */
 
 "use client";
 
 import { Avatar } from "@/components/Avatar";
+import { VoiceOnlyFace } from "@/components/call/VoiceOnlyFace";
 import { TempoCallSessionShell } from "@/components/tempo/stages/TempoCallSessionShell";
 import { useTempoCallSession } from "@/hooks/useTempoCallSession";
 import type { CallSessionEndReason } from "@/lib/call-config";
+import type { CallIOProvider } from "@/lib/call-io-provider";
 import type { DiscoveryTranscriptEntry } from "@/lib/tempo-discovery";
+
+const PERSONA_NAME = "Dana Reyes";
 
 type DiscoveryCallSessionProps = {
   attemptId: string;
+  /** Which call I/O runs (the server page's choice, testers only); the live call's own when absent. */
+  callIOProvider?: CallIOProvider;
   audioStream: MediaStream;
   videoStream?: MediaStream | null;
   onActive: () => void;
@@ -40,6 +49,7 @@ type DiscoveryCallSessionProps = {
  */
 export function DiscoveryCallSession({
   attemptId,
+  callIOProvider,
   audioStream,
   videoStream = null,
   onActive,
@@ -54,6 +64,7 @@ export function DiscoveryCallSession({
     personaRole: "dana",
     connectErrorMessage: "Could not connect to Dana Reyes. Reload and try again.",
     attemptId,
+    callIOProvider,
     audioStream,
     videoStream,
     onActive,
@@ -67,9 +78,15 @@ export function DiscoveryCallSession({
     <TempoCallSessionShell
       {...call.shell}
       connectingMessage="Connecting to Dana Reyes…"
-      personaName="Dana Reyes"
+      personaName={PERSONA_NAME}
       personaRole="Director of Operations"
-      avatar={<Avatar ref={call.avatarRef} />}
+      avatar={
+        callIOProvider === "split" ? (
+          <VoiceOnlyFace ref={call.avatarRef} personaName={PERSONA_NAME} />
+        ) : (
+          <Avatar ref={call.avatarRef} />
+        )
+      }
     />
   );
 }
