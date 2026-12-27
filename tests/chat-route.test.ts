@@ -114,14 +114,14 @@ describe("POST /api/chat", () => {
     expect(state.create).not.toHaveBeenCalled();
   });
 
-  it("each Tempo negotiation persona's system prompt is byte-for-byte what the browser sent; model and max_tokens unchanged", async () => {
+  it("each Tempo negotiation persona's system prompt is byte-for-byte what the browser sent; gpt-6-luna, the same cap under max_completion_tokens", async () => {
     for (const persona of ["tempo_negotiation_a", "tempo_negotiation_b"]) {
       state.create.mockClear();
       const res = await chat({ persona });
       expect(await res.json(), persona).toEqual({ reply: "Sure — go ahead." });
-      const args = state.create.mock.calls[0]?.[0] as { model: string; max_tokens: number; messages: SentMessage[] };
-      expect(args.model).toBe("gpt-4o");
-      expect(args.max_tokens).toBe(120);
+      const args = state.create.mock.calls[0]?.[0] as { messages: SentMessage[] };
+      expect(args).toMatchObject({ model: "gpt-6-luna", reasoning_effort: "none", max_completion_tokens: 120 });
+      expect(args).not.toHaveProperty("max_tokens");
       expect(args.messages[0]?.role).toBe("system");
       expect(sha256(args.messages[0]?.content ?? ""), persona).toBe(BEFORE[persona]);
     }

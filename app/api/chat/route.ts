@@ -25,6 +25,9 @@ import { buildPersonaSystemPrompt, type PersonaPromptContext } from "@/lib/serve
 import { createServiceClient } from "@/lib/supabase/server";
 import type { ChatRequestBody } from "@/types";
 
+/** The reply call: gpt-6-luna rejects max_tokens, so the cap goes under max_completion_tokens. */
+const CHAT_REQUEST_SETTINGS = { model: "gpt-6-luna", reasoning_effort: "none", max_completion_tokens: MAX_TOKENS } as const;
+
 function createOpenAiClient(apiKey: string): OpenAI {
   return new OpenAI({ apiKey });
 }
@@ -122,8 +125,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     ];
 
     const response = await openai.chat.completions.create({
-      model: "gpt-4o",
-      max_tokens: MAX_TOKENS,
+      ...CHAT_REQUEST_SETTINGS,
       messages: conversationHistory,
     });
 

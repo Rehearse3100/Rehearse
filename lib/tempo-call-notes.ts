@@ -1,7 +1,7 @@
 /**
  * tempo-call-notes.ts
  * AI call notes for the Tempo Reference Library (pure; no DB, no network). POST
- * /api/student/call-notes writes them once per finished call with one gpt-4o call
+ * /api/student/call-notes writes them once per finished call with one gpt-6-luna call
  * that sees ONLY the saved transcript, validates the reply here, and stores it in
  * stage_scores.call_notes; the Call notes card in components/tempo/TempoReferenceLibrary.tsx
  * shows them. Plain facts from the transcript only: no grading, advice or scores.

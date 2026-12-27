@@ -4,7 +4,7 @@
  * Tempo call (stage "discovery" or "objections"), shown in the Reference Library.
  * The attempt must be the student's own Tempo attempt and the call must be saved
  * in stage_scores. Notes already in stage_scores.call_notes are returned as they
- * are (no model call). Otherwise one gpt-4o call sees ONLY the saved transcript
+ * are (no model call). Otherwise one gpt-6-luna call sees ONLY the saved transcript
  * (lib/tempo-call-notes.ts); a valid reply is saved where call_notes is still null
  * and returned. No transcript, a failed call or an invalid reply → an error, and
  * nothing is saved.
@@ -24,9 +24,12 @@ import {
 } from "@/lib/tempo-call-notes";
 import { parseReferenceCall } from "@/lib/tempo-reference-library";
 
-const CALL_NOTES_TEMPERATURE = 0.2;
-/** Room for a two-sentence summary and three groups of up to 3 short bullets. */
-const CALL_NOTES_MAX_TOKENS = 600;
+/**
+ * The notes call: gpt-6-luna rejects max_tokens, so the cap goes under
+ * max_completion_tokens (room for a two-sentence summary and three groups of up to 3 short
+ * bullets). No temperature is sent.
+ */
+const CALL_NOTES_REQUEST_SETTINGS = { model: "gpt-6-luna", reasoning_effort: "none", max_completion_tokens: 600 } as const;
 
 /**
  * Returns { notes } for the student's finished call, writing them once if needed.
@@ -93,9 +96,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     let notes: CallNotes | null;
     try {
       const response = await new OpenAI({ apiKey }).chat.completions.create({
-        model: "gpt-4o",
-        temperature: CALL_NOTES_TEMPERATURE,
-        max_tokens: CALL_NOTES_MAX_TOKENS,
+        ...CALL_NOTES_REQUEST_SETTINGS,
         response_format: { type: "json_object" },
         messages: buildCallNotesMessages(transcript),
       });

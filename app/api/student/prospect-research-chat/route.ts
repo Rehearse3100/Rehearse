@@ -28,6 +28,9 @@ type StageDataBag = {
   directoryCompanyIds?: unknown;
 };
 
+/** The reply call: gpt-6-luna rejects max_tokens, so the cap goes under max_completion_tokens. */
+const RESEARCH_CHAT_REQUEST_SETTINGS = { model: "gpt-6-luna", reasoning_effort: "none", max_completion_tokens: MAX_TOKENS } as const;
+
 /**
  * Keeps only the user/assistant text history accepted by the model.
  */
@@ -167,8 +170,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     const openai = new OpenAI({ apiKey });
     const response = await openai.chat.completions.create({
-      model: "gpt-4o",
-      max_tokens: MAX_TOKENS,
+      ...RESEARCH_CHAT_REQUEST_SETTINGS,
       messages: [
         { role: "system", content: systemPrompt },
         ...prior.map(

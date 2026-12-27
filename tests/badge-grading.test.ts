@@ -1,8 +1,9 @@
 /**
  * badge-grading.test.ts
  * Background Tempo badge grading: input building matches the old inline code,
- * the claim rule, request parsing, the Tempo check, and completeStage's
- * fire-and-forget grade-badges call. No network, no database.
+ * the claim rule, request parsing, the Tempo check, completeStage's
+ * fire-and-forget grade-badges call, and the badge-detection request's model
+ * settings (OpenAI is mocked). No network, no database.
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -18,8 +19,18 @@ import {
   readJoinedSimulationTitle,
 } from "@/lib/tempo-attempt";
 import { buildTempoBadgeInputs } from "@/lib/tempo-badge-inputs";
-import type { AiBadgeStage, TempoBadgeStage } from "@/lib/tempo-badges";
+import { detectTempoBadges, type AiBadgeStage, type TempoBadgeStage } from "@/lib/tempo-badges";
 import { parseDiscoveryPreCallPrepFromTranscript } from "@/lib/tempo-discovery";
+
+// ── Mocked OpenAI client (the badge-detection request is read back from it) ───
+
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
+
+vi.mock("openai", () => ({
+  default: class {
+    chat = { completions: { create: openaiMock.create } };
+  },
+}));
 
 // ── Fake read-only client (records every query) ───
 
@@ -331,5 +342,35 @@ describe("completeStage", () => {
       legacyReply
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── Badge-detection request ───
+
+describe("detectTempoBadges request", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("asks gpt-6-luna (low reasoning, JSON mode) with the cap under max_completion_tokens; only known ids come back", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+    openaiMock.create.mockReset();
+    openaiMock.create.mockResolvedValue({
+      choices: [{ message: { content: JSON.stringify({ badgesEarned: ["pres_roi_quantified", "not_a_badge"] }) } }],
+    });
+
+    await expect(detectTempoBadges("presentation", "SAVED SUBMISSION")).resolves.toEqual(["pres_roi_quantified"]);
+
+    expect(openaiMock.create).toHaveBeenCalledTimes(1);
+    const args = openaiMock.create.mock.calls[0]?.[0] as { messages: Array<{ role: string; content: string }> };
+    expect(args).toMatchObject({
+      model: "gpt-6-luna",
+      reasoning_effort: "low",
+      max_completion_tokens: 4000,
+      response_format: { type: "json_object" },
+    });
+    expect(args).not.toHaveProperty("max_tokens");
+    expect(args.messages.map((message) => message.role)).toEqual(["system", "user"]);
+    expect(args.messages[1]?.content).toBe("Evaluate the following material:\n\nSAVED SUBMISSION");
   });
 });

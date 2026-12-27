@@ -2,7 +2,7 @@
  * call-notes-route.test.ts
  * POST /api/student/call-notes against a fake database client and a mocked OpenAI
  * client (no network, no live database): auth and attempt ownership, stored notes
- * returned without a model call, the one gpt-4o call that sees only the
+ * returned without a model call, the one gpt-6-luna call that sees only the
  * transcript, reply-shape validation, the conditional save, and nothing saved
  * when the transcript is missing or the call fails.
  */
@@ -215,11 +215,18 @@ describe("notes", () => {
     expect(updates()).toEqual([]);
   });
 
-  it("otherwise one gpt-4o call with only the transcript, saved where call_notes is null", async () => {
+  it("otherwise one gpt-6-luna call with only the transcript, saved where call_notes is null", async () => {
     expect(await call()).toEqual({ status: 200, json: { notes: NOTES } });
     expect(state.create).toHaveBeenCalledTimes(1);
     const args = state.create.mock.calls[0]?.[0] as { messages: Array<{ role: string; content: string }> };
-    expect(args).toMatchObject({ model: "gpt-4o", temperature: 0.2, response_format: { type: "json_object" } });
+    expect(args).toMatchObject({
+      model: "gpt-6-luna",
+      reasoning_effort: "none",
+      max_completion_tokens: 600,
+      response_format: { type: "json_object" },
+    });
+    expect(args).not.toHaveProperty("max_tokens");
+    expect(args).not.toHaveProperty("temperature");
     expect(args.messages).toEqual([
       { role: "system", content: CALL_NOTES_SYSTEM_PROMPT },
       {

@@ -232,8 +232,6 @@ const NEGOTIATION_GPT_BADGE_IDS = [
   "neg_protected_value",
 ] as const;
 
-const MAX_BADGE_DETECTION_TOKENS = 400;
-
 const DISCOVERY_BADGE_IDS: ReadonlySet<string> = new Set(
   DISCOVERY_BADGES.map((badge) => badge.id)
 );
@@ -498,7 +496,14 @@ function createOpenAiClient(apiKey: string): OpenAI {
 }
 
 /**
- * Requests one badge-detection completion from gpt-4o-mini.
+ * The badge-detection call. gpt-6-luna rejects max_tokens, so the cap goes under
+ * max_completion_tokens; it counts the low-effort reasoning as well as the JSON, hence the
+ * headroom (the scoring judge's cap, lib/server/scoring/judge.ts). No temperature is sent.
+ */
+const BADGE_DETECTION_REQUEST_SETTINGS = { model: "gpt-6-luna", reasoning_effort: "low", max_completion_tokens: 4000 } as const;
+
+/**
+ * Requests one badge-detection completion from gpt-6-luna.
  */
 async function requestBadgeDetection(
   openai: OpenAI,
@@ -506,8 +511,7 @@ async function requestBadgeDetection(
   material: string
 ): Promise<string> {
   const response = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
-    max_tokens: MAX_BADGE_DETECTION_TOKENS,
+    ...BADGE_DETECTION_REQUEST_SETTINGS,
     response_format: { type: "json_object" },
     messages: [
       { role: "system", content: systemPrompt },
