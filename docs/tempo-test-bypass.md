@@ -97,6 +97,31 @@ persona's initials and "Voice only (test)"). Combine it with a stage jump, for e
 
 Design and what was confirmed in the vendors' documentation: `docs/call-io-split-design.md`.
 
+## The same call with an avatar (`?callio=split-face`)
+
+With the bypass on, `callio=split-face` runs the split call with an Atmee avatar as the
+persona's face: Deepgram hears, ElevenLabs speaks, and the voice's sound goes to the avatar,
+whose own audio (in step with its lips) is what is heard. `callio=split` stays voice-only.
+
+- **Decided on the server**, the same way: `testCallIOProvider` accepts `split-face` only
+  with the bypass on.
+- **One more route, closed without the bypass:** `POST /api/student/call-face-session`
+  starts the avatar session and returns only the room's address and token; `DELETE` ends it.
+  The session id is kept in a cookie the page cannot read. The session's hard limit is the
+  call's backstop plus a minute.
+- **The avatar is woken in the lobby.** A V2 avatar can take minutes to start after a quiet
+  period. If it has not arrived 90 seconds after Join, the call does not start and the
+  lobby shows "The avatar is still waking up. Wait a minute, then join again."
+- **Needs three more local variables** (names in `.env.example`, values in `.env.local`
+  only): `ATMEE_API_KEY` (one key with the sessions scope, allowed both avatars),
+  `ATMEE_AVATAR_ID_DISCOVERY` and `ATMEE_AVATAR_ID_OBJECTIONS`, besides the five above.
+- **In the browser console**, connecting logs
+  `[call-io] face: room joined … ms, avatar video … ms`, and a speech whose end the avatar
+  did not report logs `[call-io] face: speech end estimated`.
+
+Design, what was confirmed in Atmee's and LiveKit's documentation, and what is still
+unproven: `docs/call-io-atmee-design.md`.
+
 ## Related
 
 `?teststage=` (`hasTestStageJump`) is a separate stage-jump helper and is **not** reused by this bypass.

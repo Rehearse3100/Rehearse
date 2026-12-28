@@ -25,7 +25,7 @@ import { DiscoveryTopBar } from "@/components/tempo/stages/DiscoveryTopBar";
 import { resumePlaybackContext } from "@/lib/audio-playback";
 import { completeStage } from "@/lib/attempt-actions";
 import type { CallSessionEndReason } from "@/lib/call-config";
-import type { CallIOProvider } from "@/lib/call-io-provider";
+import { wakeCallIO, type CallIOProvider } from "@/lib/call-io-provider";
 import {
   canBeginDiscoveryCall,
   clearDiscoveryPrepFromStorage,
@@ -136,6 +136,14 @@ export function DiscoveryStage({
     setPhase("prep");
     setPrepReady(true);
   }, [attemptId, resetStoredPrep, testBypass]);
+
+  // The lobby is showing: a call I/O that needs time to get ready (an avatar waking up)
+  // starts on it now. The live call's own provider has nothing to do here.
+  useEffect(() => {
+    if (phase === "lobby") {
+      wakeCallIO(callIOProvider, { attemptId, stage: "discovery" });
+    }
+  }, [phase, callIOProvider, attemptId]);
 
   const handlePrepChange = useCallback(
     (next: DiscoveryPreCallPrepForm): void => {

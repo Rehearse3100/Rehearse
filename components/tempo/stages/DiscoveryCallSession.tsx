@@ -10,13 +10,15 @@
  * Avatar must stay mounted for the whole call (no remount on connect) — remounting
  * tears down the Anam WebRTC session and silences Dana.
  *
- * A tester's voice-only call (callIOProvider "split", the server page's choice) has no
- * avatar: VoiceOnlyFace takes its place, and no Anam session is created.
+ * A tester's call on the separate plugs (the server page's choice) creates no Anam
+ * session: VoiceOnlyFace takes the Avatar's place for the voice-only call (callIOProvider
+ * "split"), and VideoFace, which shows the avatar streamed into a room, for "split-face".
  */
 
 "use client";
 
 import { Avatar } from "@/components/Avatar";
+import { VideoFace } from "@/components/call/VideoFace";
 import { VoiceOnlyFace } from "@/components/call/VoiceOnlyFace";
 import { TempoCallSessionShell } from "@/components/tempo/stages/TempoCallSessionShell";
 import { useTempoCallSession } from "@/hooks/useTempoCallSession";
@@ -74,19 +76,27 @@ export function DiscoveryCallSession({
     onEnded,
   });
 
+  // The face for the call I/O in use: the streamed avatar, the voice-only tile, or Anam's Avatar.
+  const face =
+    callIOProvider === "split-face" ? (
+      <VideoFace ref={call.avatarRef} personaName={PERSONA_NAME} />
+    ) : callIOProvider === "split" ? (
+      <VoiceOnlyFace ref={call.avatarRef} personaName={PERSONA_NAME} />
+    ) : (
+      <Avatar ref={call.avatarRef} />
+    );
+
   return (
     <TempoCallSessionShell
       {...call.shell}
-      connectingMessage="Connecting to Dana Reyes…"
+      connectingMessage={
+        callIOProvider === "split-face"
+          ? "Connecting to Dana Reyes… The avatar can take a minute to wake up."
+          : "Connecting to Dana Reyes…"
+      }
       personaName={PERSONA_NAME}
       personaRole="Director of Operations"
-      avatar={
-        callIOProvider === "split" ? (
-          <VoiceOnlyFace ref={call.avatarRef} personaName={PERSONA_NAME} />
-        ) : (
-          <Avatar ref={call.avatarRef} />
-        )
-      }
+      avatar={face}
     />
   );
 }

@@ -12,7 +12,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAnamCallIO } from "@/lib/call-io-anam";
-import { CALL_IO_PROVIDER, CALL_IO_PROVIDERS, createCallIO } from "@/lib/call-io-provider";
+import { CALL_IO_PROVIDER, CALL_IO_PROVIDERS, createCallIO, wakeCallIO } from "@/lib/call-io-provider";
 import { testCallIOProvider } from "@/lib/tempo-test-bypass";
 
 // ── Avatar module, SDK and AudioContext mocks ───
@@ -104,13 +104,16 @@ describe("testCallIOProvider", () => {
   it("the separate plugs only when the bypass is on and the address asks for them", () => {
     expect(testCallIOProvider(true, "split")).toBe("split");
     expect(testCallIOProvider(true, " split ")).toBe("split");
+    // The same call with the avatar's face.
+    expect(testCallIOProvider(true, "split-face")).toBe("split-face");
+    expect(testCallIOProvider(true, " split-face ")).toBe("split-face");
   });
 
   it("the live call's own provider otherwise, whatever the address says", () => {
-    for (const requested of ["split", " split ", "anam", "SPLIT", "", "deepgram", undefined]) {
+    for (const requested of ["split", " split ", "split-face", "anam", "SPLIT", "", "deepgram", undefined]) {
       expect(testCallIOProvider(false, requested), String(requested)).toBe("anam");
     }
-    for (const requested of ["anam", "SPLIT", "", "deepgram", "split,anam", undefined]) {
+    for (const requested of ["anam", "SPLIT", "", "deepgram", "split,anam", "split-faces", "face", "atmee", undefined]) {
       expect(testCallIOProvider(true, requested), String(requested)).toBe("anam");
     }
   });
@@ -119,9 +122,9 @@ describe("testCallIOProvider", () => {
 // ── The provider ───
 
 describe("the provider", () => {
-  it("the live call stays on \"anam\"; \"split\" is one of the providers there are", () => {
+  it("the live call stays on \"anam\"; \"split\" and \"split-face\" are the other providers there are", () => {
     expect(CALL_IO_PROVIDER).toBe("anam");
-    expect(CALL_IO_PROVIDERS).toEqual(["anam", "split"]);
+    expect(CALL_IO_PROVIDERS).toEqual(["anam", "split", "split-face"]);
   });
 
   it("with no provider given, or \"anam\", the call I/O is built through Anam's builder", () => {
@@ -203,5 +206,67 @@ describe("the split call I/O's session", () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 502 }));
     await expect(io.voice.speak("Hi.").sent).rejects.toThrow("Speech request failed (502).");
     expect(sent()[0]?.body).toEqual({ attemptId: "attempt-8", stage: "discovery", text: "Hi." });
+  });
+});
+
+// ── The split call with a face ───
+
+describe("the \"split-face\" provider", () => {
+  it("is built without Anam, with the avatar's face: not ready until its room is joined", () => {
+    const callHost = host();
+    const io = createCallIO(callHost as never, "split-face");
+    expect(createAnamCallIO).not.toHaveBeenCalled();
+    expect(Object.keys(io).sort()).toEqual(["face", "hearing", "listen", "voice"]);
+
+    callHost.surface.current = {};
+    expect(io.face.isMounted()).toBe(true);
+    expect(io.face.isReady()).toBe(false);
+    expect(io.face.notReadyMessage()).toBe("The avatar is still waking up. Wait a minute, then join again.");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("the voice's sound goes to the face's own sink, never to the speakers", async () => {
+    const io = createCallIO(host() as never, "split-face");
+    io.face.prepare({ attemptId: "attempt-9", stage: "discovery" });
+    const sound = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(3_200).fill(1));
+        controller.close();
+      },
+    });
+    fetchMock.mockResolvedValueOnce(new Response(sound, { status: 200 }));
+    await io.voice.speak("Go on.").sent;
+    await flush();
+    // The voice still asks our server with the session the face was given.
+    expect(sent()[0]).toEqual({
+      url: "/api/student/call-speech",
+      body: { attemptId: "attempt-9", stage: "discovery", text: "Go on." },
+    });
+    expect(audio.sourcesStarted).toBe(0);
+  });
+});
+
+// ── Waking in the lobby ───
+
+describe("wakeCallIO", () => {
+  it("\"split-face\" asks our server for the avatar's session while the student is in the lobby", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ roomUrl: "wss://room.example", roomToken: "room-token" }), { status: 200 }));
+    wakeCallIO("split-face", { attemptId: "attempt-wake-1", stage: "objections" });
+    await flush();
+    expect(sent()).toEqual([
+      { url: "/api/student/call-face-session", body: { attemptId: "attempt-wake-1", stage: "objections" } },
+    ]);
+    // Asked once per attempt and stage, however often the lobby shows.
+    wakeCallIO("split-face", { attemptId: "attempt-wake-1", stage: "objections" });
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("the live call's provider and the voice-only call have nothing to wake", async () => {
+    for (const provider of ["anam", "split", undefined] as const) {
+      wakeCallIO(provider, { attemptId: "attempt-wake-2", stage: "discovery" });
+    }
+    await flush();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

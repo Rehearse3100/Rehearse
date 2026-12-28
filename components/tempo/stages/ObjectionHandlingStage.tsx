@@ -10,7 +10,7 @@
 
 "use client";
 
-import { useCallback, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { HandoffModal } from "@/components/tempo/HandoffModal";
 import { ReferenceLibraryDrawer } from "@/components/tempo/ReferenceLibraryDrawer";
@@ -28,7 +28,7 @@ import { ObjectionHandlingTopBar } from "@/components/tempo/stages/ObjectionHand
 import { resumePlaybackContext } from "@/lib/audio-playback";
 import { completeStage } from "@/lib/attempt-actions";
 import type { CallSessionEndReason } from "@/lib/call-config";
-import type { CallIOProvider } from "@/lib/call-io-provider";
+import { wakeCallIO, type CallIOProvider } from "@/lib/call-io-provider";
 import {
   EMPTY_TRACKER,
   type ObjectionHandlingPhase,
@@ -86,6 +86,14 @@ export function ObjectionHandlingStage({
   const [referenceLibraryOpen, setReferenceLibraryOpen] = useState(false);
 
   const submittingRef = useRef(false);
+
+  // The lobby is showing: a call I/O that needs time to get ready (an avatar waking up)
+  // starts on it now. The live call's own provider has nothing to do here.
+  useEffect(() => {
+    if (phase === "lobby") {
+      wakeCallIO(callIOProvider, { attemptId, stage: "objections" });
+    }
+  }, [phase, callIOProvider, attemptId]);
 
   const objectionsMeta = TEMPO_HANDOFF_STAGE_META.objections;
   const negotiationMeta = TEMPO_HANDOFF_STAGE_META.negotiation;
