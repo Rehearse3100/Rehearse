@@ -14,7 +14,8 @@
  * - complete-stage: Tempo Prospecting graded and scored on the server (a still-pending ICP
  *   graded once more first), the browser's score ignored for every Tempo stage (the other
  *   Tempo stages are saved as 0 with a fixed sentence) and honoured only outside Tempo,
- *   and a response that carries no marks or breakdown;
+ *   and a response that carries no marks or breakdown; a stage that is not one of the
+ *   simulation's own refused (400), in tester mode too, with nothing written;
  * - the Prospecting badges, decided by code from the opening-message review (each rule
  *   earned and not, the Build Your Agent badges never), saved with the score at submit
  *   and pending only while the review is pending; grade-badges grading a pending review
@@ -44,6 +45,7 @@ import {
   pickSelectedLead,
 } from "@/lib/server/tempo-prospecting-grading";
 import { detectTempoBadges, PROSPECTING_BADGES } from "@/lib/tempo-badges";
+import { TEMPO_STAGES } from "@/lib/tempo-simulation";
 
 // ── Fakes ───
 
@@ -1175,6 +1177,115 @@ describe("complete-stage: a stage is submitted once", () => {
     state.takeAction.mockResolvedValue(await refused("stage_submit"));
     const res = await postComplete(PRESENTATION);
     expect(res.status).toBe(404);
+  });
+});
+
+describe("complete-stage: only the simulation's own stages can be submitted", () => {
+  /** Tempo's stages, written out here on purpose: a change to the simulation's list has to be repeated in this test. */
+  const TEMPO_STAGE_NAMES = ["prospecting", "discovery", "presentation", "objections", "close"];
+  /** Not a Tempo stage: made up, near misses, not text, and the two names of the shared stage order that Tempo never submits. */
+  const NOT_TEMPO_STAGES: unknown[] = ["bonus_round", "results", "lead_gen", "Close", "discovery ", 7, { name: "close" }, ["close"]];
+  const tempoAttempt = (currentStage: string): Record<string, unknown> => ({
+    id: "attempt-1",
+    student_id: "student-1",
+    ...TEMPO,
+    stage_data: { icp: GRADED_ICP },
+    current_stage: currentStage,
+    status: "in_progress",
+    total_score: 12,
+  });
+  const bodyFor = (stage: unknown): Record<string, unknown> =>
+    stage === "prospecting" ? prospectingBody() : { attemptId: "attempt-1", stage, score: 9999, feedback: "Forged.", transcript: "{}" };
+  const wrote = (): boolean => state.queries.some((query) => query.op !== "select");
+
+  it("the stages are the simulation's own list (lib/tempo-simulation.ts)", () => {
+    expect(TEMPO_STAGES.map((stage) => stage.stageKey)).toEqual(TEMPO_STAGE_NAMES);
+  });
+
+  // Each case in a list of its own, so a list given as the stage is not taken apart.
+  it.each(NOT_TEMPO_STAGES.map((stage) => [stage]))(
+    "%j is refused: 400 with a generic sentence; nothing graded, written or moved",
+    async (stage) => {
+      state.attempt = tempoAttempt("close");
+      const before = { ...state.attempt };
+      const res = await postComplete(bodyFor(stage));
+      expect(res.status).toBe(400);
+      // The whole answer: the name sent is never repeated, and no real stage is named.
+      expect(await res.json()).toEqual({ error: "Unknown stage." });
+      expect(wrote()).toBe(false);
+      expect(state.create).not.toHaveBeenCalled();
+      // Not moved and not completed.
+      expect(state.attempt).toEqual(before);
+      // The saving guard, whose counter carries the stage's name, is never asked.
+      expect(state.takeAction.mock.calls.map((call) => call[1])).toEqual(["stage_submit"]);
+    }
+  );
+
+  it.each(TEMPO_STAGE_NAMES)("Tempo %s still works: saved, and the attempt moves on", async (stage) => {
+    state.attempt = tempoAttempt(stage);
+    const res = await postComplete(bodyFor(stage));
+    expect(res.status).toBe(200);
+    const next = TEMPO_STAGE_NAMES[TEMPO_STAGE_NAMES.indexOf(stage) + 1] ?? "results";
+    expect((await res.json()) as Record<string, unknown>).toMatchObject({ nextStage: next });
+    expect(upsertedRow()).toMatchObject({ stage });
+    expect(state.attempt.current_stage).toBe(next);
+  });
+
+  it.each(["bonus_round", "results", "lead_gen"])("with the tester flag on, %s is still refused and nothing is written", async (stage) => {
+    vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
+    try {
+      state.attempt = tempoAttempt("lead_gen");
+      const before = { ...state.attempt };
+      const res = await postComplete(bodyFor(stage));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "Unknown stage." });
+      expect(wrote()).toBe(false);
+      expect(state.attempt).toEqual(before);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(TEMPO_STAGE_NAMES)("with the tester flag on, a new attempt can still jump to %s", async (stage) => {
+    vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
+    try {
+      state.attempt = tempoAttempt("lead_gen");
+      const res = await postComplete(bodyFor(stage));
+      expect(res.status).toBe(200);
+      expect(upsertedRow()).toMatchObject({ stage });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("outside Tempo the list is the shared stage order: a made-up name and \"results\" are refused, its stages are saved as before", async () => {
+    const legacyAttempt = (currentStage: string): Record<string, unknown> => ({
+      id: "attempt-1",
+      student_id: "student-1",
+      ...LEGACY,
+      stage_data: {},
+      current_stage: currentStage,
+      status: "in_progress",
+    });
+    const legacyBody = (stage: string): Record<string, unknown> => ({ attemptId: "attempt-1", stage, score: 42, feedback: "Browser feedback.", transcript: "{}" });
+
+    for (const stage of ["bonus_round", "results"]) {
+      state.queries = [];
+      state.attempt = legacyAttempt("close");
+      const before = { ...state.attempt };
+      const res = await postComplete(legacyBody(stage));
+      expect(res.status, stage).toBe(400);
+      expect(await res.json()).toEqual({ error: "Unknown stage." });
+      expect(wrote(), stage).toBe(false);
+      expect(state.attempt).toEqual(before);
+    }
+    for (const stage of ["lead_gen", "prospecting", "discovery", "presentation", "objections", "close"]) {
+      state.queries = [];
+      state.attempt = legacyAttempt(stage);
+      const res = await postComplete(legacyBody(stage));
+      expect(res.status, stage).toBe(200);
+      expect(upsertedRow(), stage).toMatchObject({ stage, score: 42, feedback: "Browser feedback." });
+    }
   });
 });
 

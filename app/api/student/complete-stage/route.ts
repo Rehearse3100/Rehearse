@@ -23,6 +23,9 @@
  * saved is 429 and asked again by the page; and submissions are rate-limited per student
  * (429; lib/server/action-limits.ts). With the tester flag on, whose stage jumps submit
  * stages again and out of order on purpose, the first two rules are skipped.
+ *
+ * Only one of the attempt's simulation's own stages can be submitted: any other name is
+ * 400, with the tester flag on too, before anything is graded, written or moved.
  */
 
 import { NextResponse } from "next/server";
@@ -43,6 +46,7 @@ import { isTempoAttempt, readJoinedSimulationTitle } from "@/lib/tempo-attempt";
 import { buildTempoBadgeInputs } from "@/lib/tempo-badge-inputs";
 import { detectTempoBadges } from "@/lib/tempo-badges";
 import { convertLead } from "@/lib/tempo-lead-conversion";
+import { TEMPO_STAGES } from "@/lib/tempo-simulation";
 import { isGateBypassEnabled } from "@/lib/tempo-test-bypass";
 import { STAGE_ORDER, type SimulationStage } from "@/types";
 
@@ -52,6 +56,19 @@ export const maxDuration = 60;
 /** What a Tempo stage is saved with until it is scored on the server: never the browser's numbers. */
 const TEMPO_UNSCORED_STAGE = { score: 0, feedback: "Submitted — scoring coming soon" } as const;
 const STAGE_NOT_OPEN_ERROR = "This stage is not open on your attempt.";
+const STAGE_UNKNOWN_ERROR = "Unknown stage.";
+
+/**
+ * The stages of an attempt's simulation, the only ones it can submit. Tempo's are its own
+ * stage list (lib/tempo-simulation.ts). An attempt outside Tempo has no list of its own:
+ * it gets the shared stage order without "results", where an attempt ends and which is
+ * never submitted.
+ */
+function simulationStages(isTempo: boolean): readonly SimulationStage[] {
+  return isTempo
+    ? TEMPO_STAGES.map((definition): SimulationStage => definition.stageKey)
+    : STAGE_ORDER.filter((name): boolean => name !== "results");
+}
 
 /**
  * True when `stage` comes after the stage the attempt is on (a new attempt's "lead_gen"
@@ -125,6 +142,19 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (!limit.ok) {
       return limit.response;
     }
+
+    // Tempo is decided from the DB row, never the request.
+    const isTempo = isTempoAttempt(
+      attempt.class_id,
+      attempt.simulation_id,
+      readJoinedSimulationTitle(attempt.simulations)
+    );
+    // Only the simulation's own stages can be submitted, in tester mode too. Any other
+    // name is refused here, before anything is graded, written or moved.
+    if (!simulationStages(isTempo).includes(stage)) {
+      return NextResponse.json({ error: STAGE_UNKNOWN_ERROR }, { status: 400 });
+    }
+
     if (savedScoreError) {
       console.error("[complete-stage] saved score lookup failed:", savedScoreError);
       return NextResponse.json({ error: "Could not save stage progress." }, { status: 500 });
@@ -156,12 +186,6 @@ export async function POST(request: Request): Promise<NextResponse> {
       return saving.response;
     }
 
-    // Tempo is decided from the DB row, never the request.
-    const isTempo = isTempoAttempt(
-      attempt.class_id,
-      attempt.simulation_id,
-      readJoinedSimulationTitle(attempt.simulations)
-    );
     let stageData = (attempt.stage_data ?? {}) as Record<string, unknown>;
     // Tempo: the score and feedback the browser sends are ignored. Until a stage is scored
     // on the server it is saved as 0 with the fixed sentence (Prospecting is scored below).

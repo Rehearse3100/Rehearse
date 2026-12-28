@@ -4,6 +4,11 @@ Written as Part A of the task, before any code changed: what Atmee's and LiveKit
 documentation says (section A), then the design proposed for Part B (section B). Part B
 was approved and built; section C records how it was built.
 
+**Corrected 2026-12-28:** the lobby wake proposed in B.4 and built in Part B was removed on
+2026-12-27 with the waiting line (commit f760096). `wakeCallIO` and `wakeAtmeeFace` no
+longer exist. B.4, the file tables in B.10 and points 1 and 2 of section C now say what the
+code does.
+
 Goal: the tester-only split call (Deepgram hears, ElevenLabs speaks) shows an Atmee V2
 avatar that lip-syncs the voice. Atmee runs avatar-only: it renders the face inside a
 LiveKit room that Atmee hosts. Students keep the Anam call, unchanged, and the voice-only
@@ -125,13 +130,16 @@ voice writes its 16 kHz sound to the avatar and not to the speakers.
 - **Starting again** (a reload, a second join): `POST` first ends the session the cookie
   names, so one browser never holds two.
 
-### 4. Waking the avatar in the lobby
+### 4. Waking the avatar
 
-- When the lobby shows, the stage calls a new provider function, `wakeCallIO(provider,
-  session)`. For `"split-face"` it sends the `POST`, retrying while the avatar is warming,
-  and keeps the pass. Nothing is billed: billing needs both sides in the room.
-- On Join the face uses that pass. If its room has already gone (nobody joined in time),
-  it asks for a new one, which is quick once the avatar is warm.
+- **There is no lobby wake.** The proposal was to start a session when the lobby shows
+  (`wakeCallIO`), keep its pass and use it at Join. That was built and then removed with
+  the waiting line: a session may only be started by a student who holds a place in the
+  call line, and the lobby comes before the place
+  (`docs/call-waiting-line-design.md`).
+- **The avatar wakes at Join.** Once the student has a place, the face sends the `POST`
+  and tries again while the avatar is warming (the 503 with the seconds to wait). A
+  warming answer is not billed and is not counted as a session start.
 - **Still warming at Join:** the student sees the call screen's existing connecting
   overlay, with one added line for this provider ("The avatar can take a minute to wake
   up"). After 90 seconds without the avatar the call does not start and the lobby shows
@@ -188,7 +196,7 @@ streams and RPC, and no smaller library does that; writing it by hand is not rea
 
 | File | What |
 |---|---|
-| `lib/call-io-atmee.ts` | the face part, its sink, the lobby wake |
+| `lib/call-io-atmee.ts` | the face part and its sink (the lobby wake it also held was removed) |
 | `components/call/VideoFace.tsx` | the avatar's video and audio on the call screen |
 | `lib/server/call-face-config.ts` | the key from the environment (the avatar ids moved to the simulations table on 2026-12-27) |
 | `app/api/student/call-face-session/route.ts` | `POST` start, `DELETE` end |
@@ -199,7 +207,7 @@ streams and RPC, and no smaller library does that; writing it by hand is not rea
 | File | Change |
 |---|---|
 | `lib/tempo-test-bypass.ts` | `testCallIOProvider` also accepts `split-face` |
-| `DiscoveryStage.tsx`, `ObjectionHandlingStage.tsx` | call `wakeCallIO` when the lobby shows |
+| `DiscoveryStage.tsx`, `ObjectionHandlingStage.tsx` | nothing today: the `wakeCallIO` call made when the lobby shows was removed |
 | `package.json`, `package-lock.json` | `livekit-client` (ask-first files) |
 | `.env.example`, `docs/tempo-test-bypass.md` | the three names; the switch |
 | `tests/call-io-split.test.ts` | the provider list and the new value |
@@ -208,7 +216,7 @@ streams and RPC, and no smaller library does that; writing it by hand is not rea
 
 | File | Change |
 |---|---|
-| `lib/call-io-provider.ts` | the `"split-face"` provider and `wakeCallIO` |
+| `lib/call-io-provider.ts` | the `"split-face"` provider (`wakeCallIO` was removed) |
 | `DiscoveryCallSession.tsx`, `ObjectionHandlingCallSession.tsx` | render `VideoFace` for `"split-face"`; the extra connecting line |
 
 **No change:** the hook, `useTempoCallSession`, `lib/call-io.ts`, the composer, the
@@ -268,12 +276,11 @@ as the sender is still unproven (risk 1).
 
 **Details the proposal left open, as built**
 
-1. **The lobby's pass is used for 45 seconds after it was issued**, then a new one is
-   asked for. The proposal said "if its room has already gone"; a room that has gone cannot
-   be told apart from an avatar that has not arrived yet, so age decides. Atmee ends a
-   room nobody joined about a minute after the avatar.
-2. **One wake-up at a time** per attempt and stage. A Join that comes while it is still
-   warming waits for that same wake-up.
+1. **Removed with the lobby wake.** As first built, the lobby's pass was used for 45
+   seconds after it was issued and then a new one was asked for. There is no lobby pass
+   now: the pass is asked for at Join, after the student has a place in line.
+2. **Removed with the lobby wake.** As first built, there was one wake-up at a time per
+   attempt and stage, and a Join waited for it. Now the only request is the one Join makes.
 3. **Which speech a report belongs to:** the avatar's "started" goes to the oldest speech
    whose sound has gone out, its "finished" to the oldest speech that has ended. A
    "finished" that says the speech was interrupted is ignored: a cut-in already finished it.

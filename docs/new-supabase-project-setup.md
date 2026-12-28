@@ -8,7 +8,7 @@ Ordered checklist after creating a brand-new Supabase project. The old project i
 2. Paste the entire contents of [`supabase/FULL-SETUP.sql`](../supabase/FULL-SETUP.sql).
    Historical incremental migrations live in [`supabase/archive/`](../supabase/archive/) and must not be run.
 3. Run once. The last result should be **one summary row** with:
-   - `expected_tables_present` = **15**
+   - `expected_tables_present` = **20**
    - `tempo_row_exists` = **true**
    - `anam_ids_populated` = **true**
    - `onboarding_videos_bucket_public` = **true**
@@ -212,7 +212,7 @@ Resolved at runtime from `simulations.anam_avatar_ids` / `anam_voice_ids` via `a
 Docker / Homebrew Postgres CLI were unavailable in the agent environment. Validation used **PGlite** (Postgres-compatible WASM) with stub `auth` + `storage` schemas:
 
 1. Ran adapted `FULL-SETUP.sql` **twice** (idempotent) — success.
-2. Summary row checks all passed (15 tables, Tempo row, Anam IDs, public bucket, v2 columns).
+2. Summary row checks all passed (15 tables at the time; the final check lists 20 today. Tempo row, Anam IDs, public bucket, v2 columns).
 3. Ran `generateProspectDirectory` against the local PGlite DB via a temporary client shim (not committed).
 4. Verification: **64** companies, class split **9 / 16 / 7 / 32**, `fit_rank = 1` → Summit Dental Group, **0** documents, **192** contacts.
 
