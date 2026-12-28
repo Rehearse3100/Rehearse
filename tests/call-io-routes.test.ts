@@ -6,9 +6,11 @@
  * a bad body is 400; an attempt that isn't the student's, or isn't Tempo's, is 404; and no
  * refusal reaches a vendor. The pass route returns Deepgram's short-lived token and never
  * the key; the speech route streams ElevenLabs' sound through and never returns the key,
- * the voice id or the model. A vendor's failure is logged on the server and answered with
- * a generic message. Sign-in, the database and both vendors (fetch) are mocked; nothing
- * leaves the machine.
+ * the voice id or the model. The voice id comes from the attempt's own simulation
+ * (simulations.call_voice_ids, loaded by the same query as the attempt); a simulation with
+ * none for the stage is refused. A vendor's failure is logged on the server and answered
+ * with a generic message. Sign-in, the database and both vendors (fetch) are mocked;
+ * nothing leaves the machine.
  */
 
 import { NextResponse } from "next/server";
@@ -24,7 +26,7 @@ const state = vi.hoisted(() => ({
   auth: vi.fn(),
   attempt: null as Record<string, unknown> | null,
   attemptError: null as Record<string, unknown> | null,
-  queries: [] as Array<{ table: string; eqs: Array<[string, unknown]> }>,
+  queries: [] as Array<{ table: string; columns: string; eqs: Array<[string, unknown]> }>,
 }));
 
 vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
@@ -32,10 +34,13 @@ vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
 vi.mock("@/lib/supabase/server", () => ({
   createServiceClient: () => ({
     from(table: string) {
-      const query = { table, eqs: [] as Array<[string, unknown]> };
+      const query = { table, columns: "", eqs: [] as Array<[string, unknown]> };
       state.queries.push(query);
       const builder = {
-        select: () => builder,
+        select(columns: string) {
+          query.columns = columns;
+          return builder;
+        },
         eq(column: string, value: unknown) {
           query.eqs.push([column, value]);
           return builder;
@@ -88,12 +93,23 @@ function soundResponse(): Response {
   return new Response(body, { status: 200 });
 }
 
+/** The attempt as the database returns it, with its own simulation's id maps joined. */
+function attemptRow(simulation: unknown): Record<string, unknown> {
+  return { id: "attempt-1", simulation_id: TEMPO_SIMULATION_ID, simulations: simulation };
+}
+
+/** The simulation's ids for the split call, as stored. */
+const SIMULATION_IDS = {
+  call_voice_ids: { discovery: "voice-dana", objections: "voice-kim" },
+  call_avatar_ids: { discovery: "avatar-dana", objections: "avatar-kim" },
+};
+
 let errorLog: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   state.auth.mockReset();
   state.auth.mockResolvedValue({ ok: true, session: { studentId: "student-1" } });
-  state.attempt = { id: "attempt-1", simulation_id: TEMPO_SIMULATION_ID };
+  state.attempt = attemptRow(SIMULATION_IDS);
   state.attemptError = null;
   state.queries = [];
   fetchMock.mockReset();
@@ -101,8 +117,6 @@ beforeEach(() => {
   vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
   vi.stubEnv("DEEPGRAM_API_KEY", DEEPGRAM_KEY);
   vi.stubEnv("ELEVENLABS_API_KEY", ELEVENLABS_KEY);
-  vi.stubEnv("ELEVENLABS_VOICE_ID_DISCOVERY", "voice-dana");
-  vi.stubEnv("ELEVENLABS_VOICE_ID_OBJECTIONS", "voice-kim");
   vi.stubEnv("ELEVENLABS_MODEL_ID", "");
   // Silenced, and cleared so each test sees only its own log lines.
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -159,12 +173,19 @@ describe.each(ROUTES)("POST /api/student/%s: the shared checks", (_name, call) =
     const res = await call({ attemptId: "someone-elses", stage: "discovery", text: "Hi." });
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "Attempt not found." });
-    expect(state.queries).toEqual([{ table: "attempts", eqs: [["id", "someone-elses"], ["student_id", "student-1"]] }]);
+    // One query: the attempt, with its own simulation's id maps joined to it.
+    expect(state.queries).toEqual([
+      {
+        table: "attempts",
+        columns: "id, simulation_id, simulations(call_voice_ids, call_avatar_ids)",
+        eqs: [["id", "someone-elses"], ["student_id", "student-1"]],
+      },
+    ]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("404 for an attempt that isn't Tempo's, or when the lookup fails (the error stays in the log)", async () => {
-    state.attempt = { id: "attempt-1", simulation_id: "another-simulation" };
+    state.attempt = { ...attemptRow(SIMULATION_IDS), simulation_id: "another-simulation" };
     expect((await call()).status).toBe(404);
 
     state.attempt = null;
@@ -208,6 +229,16 @@ describe("POST /api/student/call-hearing-pass", () => {
     const empty = await hearingPass();
     expect(empty.status).toBe(502);
     expect(await empty.json()).toEqual({ error: "Could not start the call's hearing." });
+  });
+
+  it("needs no voice or avatar id: a simulation with none still gets its pass, and no id is in the answer", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ access_token: "jwt-1", expires_in: 30 }), { status: 200 }));
+    state.attempt = attemptRow({ call_voice_ids: {}, call_avatar_ids: {} });
+    expect((await hearingPass()).status).toBe(200);
+
+    state.attempt = attemptRow(SIMULATION_IDS);
+    const text = await (await hearingPass()).text();
+    expect(text).not.toMatch(/voice-dana|voice-kim|avatar-dana|avatar-kim/);
   });
 
   it("no key on the server, or Deepgram unreachable: 500 with a generic message", async () => {
@@ -275,18 +306,59 @@ describe("POST /api/student/call-speech", () => {
     expect((await speech({ attemptId: "attempt-1", stage: "discovery", text: "x".repeat(1_000) })).status).toBe(200);
   });
 
-  it("a voice or key missing on the server: 500 with a generic message, the variable's name in the log only", async () => {
-    vi.stubEnv("ELEVENLABS_VOICE_ID_DISCOVERY", "");
+  it("the voice is the attempt's own simulation's, read from its row", async () => {
+    state.attempt = attemptRow({ call_voice_ids: { discovery: "  voice-of-this-simulation  " }, call_avatar_ids: {} });
+    fetchMock.mockResolvedValue(soundResponse());
+    expect((await speech()).status).toBe(200);
+    expect(vendorCall().url).toBe(
+      "https://api.elevenlabs.io/v1/text-to-speech/voice-of-this-simulation/stream?output_format=pcm_16000"
+    );
+
+    // The join may come back as a one-row list.
+    fetchMock.mockClear();
+    state.attempt = attemptRow([{ call_voice_ids: { discovery: "voice-in-a-list" }, call_avatar_ids: {} }]);
+    await speech();
+    expect(vendorCall().url).toContain("/voice-in-a-list/");
+  });
+
+  it("a simulation with no voice for the stage is refused: a generic 500, the stage and the column in the log only", async () => {
+    for (const simulation of [
+      { call_voice_ids: { objections: "voice-kim" }, call_avatar_ids: SIMULATION_IDS.call_avatar_ids },
+      { call_voice_ids: {}, call_avatar_ids: SIMULATION_IDS.call_avatar_ids },
+      { call_voice_ids: { discovery: "   " } },
+      { call_voice_ids: { discovery: 42 } },
+      { call_voice_ids: ["voice-dana"] },
+      { call_voice_ids: null },
+      {},
+      null,
+      [],
+    ]) {
+      errorLog.mockClear();
+      state.attempt = attemptRow(simulation);
+      const res = await speech();
+      expect(res.status, JSON.stringify(simulation)).toBe(500);
+      const text = await res.text();
+      expect(JSON.parse(text)).toEqual({ error: "Could not speak the reply." });
+      expect(text).not.toMatch(/call_voice_ids|discovery|voice-/);
+      expect(String(errorLog.mock.calls[0]?.[0])).toContain("stage 'discovery'");
+      expect(String(errorLog.mock.calls[0]?.[0])).toContain("simulations.call_voice_ids");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // The other stage of the same simulation still speaks.
+    state.attempt = attemptRow({ call_voice_ids: { objections: "voice-kim" } });
+    fetchMock.mockResolvedValue(soundResponse());
+    expect((await speech({ attemptId: "attempt-1", stage: "objections", text: "Go on." })).status).toBe(200);
+  });
+
+  it("the key missing on the server: 500 with a generic message, the variable's name in the log only", async () => {
+    vi.stubEnv("ELEVENLABS_API_KEY", "");
     const res = await speech();
     expect(res.status).toBe(500);
     const text = await res.text();
     expect(JSON.parse(text)).toEqual({ error: "Could not speak the reply." });
     expect(text).not.toContain("ELEVENLABS");
-    expect(String(errorLog.mock.calls[0]?.[0])).toContain("ELEVENLABS_VOICE_ID_DISCOVERY");
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    vi.stubEnv("ELEVENLABS_API_KEY", "");
-    expect((await speech()).status).toBe(500);
+    expect(String(errorLog.mock.calls[0]?.[0])).toContain("ELEVENLABS_API_KEY");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

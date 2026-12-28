@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS public.simulations (
   simli_face_id text NOT NULL DEFAULT '',
   anam_avatar_ids jsonb NOT NULL DEFAULT '{}'::jsonb,
   anam_voice_ids jsonb NOT NULL DEFAULT '{}'::jsonb,
+  call_voice_ids jsonb NOT NULL DEFAULT '{}'::jsonb,
+  call_avatar_ids jsonb NOT NULL DEFAULT '{}'::jsonb,
   is_published boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -66,6 +68,21 @@ COMMENT ON COLUMN public.simulations.anam_avatar_ids IS
 
 COMMENT ON COLUMN public.simulations.anam_voice_ids IS
   'Per-stage Anam voice UUIDs, e.g. {"discovery":"…","objections":"…"}';
+
+-- 2026-12-27: the persona voices and faces of the separate call I/O (the split call), one
+-- set per simulation, by call stage. Vendor-neutral names. No ids are seeded here: they
+-- are stored with a separate UPDATE (see the OPTIONAL block near the end of this file).
+ALTER TABLE public.simulations
+  ADD COLUMN IF NOT EXISTS call_voice_ids jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE public.simulations
+  ADD COLUMN IF NOT EXISTS call_avatar_ids jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+COMMENT ON COLUMN public.simulations.call_voice_ids IS
+  'Per-stage voice ids for the separate call I/O, e.g. {"discovery":"…","objections":"…"}';
+
+COMMENT ON COLUMN public.simulations.call_avatar_ids IS
+  'Per-stage avatar ids for the separate call I/O, e.g. {"discovery":"…","objections":"…"}';
 
 -- ── Classes ──────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS public.classes (
@@ -631,6 +648,14 @@ NOTIFY pgrst, 'reload schema';
 -- UPDATE public.simulations
 --   SET anam_avatar_ids = '{"discovery":"PASTE","objections":"PASTE"}'::jsonb,
 --       anam_voice_ids  = '{"discovery":"PASTE","objections":"PASTE"}'::jsonb
+-- WHERE id = '00000000-0000-0000-0000-000000000002';
+
+-- =============================================================================
+-- OPTIONAL — the split call's voices and faces (not seeded above: no ids in this file)
+-- =============================================================================
+-- UPDATE public.simulations
+--   SET call_voice_ids  = '{"discovery":"PASTE","objections":"PASTE"}'::jsonb,
+--       call_avatar_ids = '{"discovery":"PASTE","objections":"PASTE"}'::jsonb
 -- WHERE id = '00000000-0000-0000-0000-000000000002';
 
 -- ── Final check (SQL Editor shows only the last result) ──────────────────────

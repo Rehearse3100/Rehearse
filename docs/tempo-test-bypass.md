@@ -88,10 +88,15 @@ persona's initials and "Voice only (test)"). Combine it with a stage jump, for e
   is ignored and every call runs on Anam.
 - **The routes are closed without the bypass.** `POST /api/student/call-hearing-pass` and
   `POST /api/student/call-speech` answer 404 unless the bypass is on, whatever the request.
-- **Needs five local variables** (names in `.env.example`, values in `.env.local` only):
-  `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID_DISCOVERY`,
-  `ELEVENLABS_VOICE_ID_OBJECTIONS`, and optionally `ELEVENLABS_MODEL_ID`. Restart the dev
-  server after adding them.
+- **Needs three local variables** (names in `.env.example`, values in `.env.local` only):
+  `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`, and optionally `ELEVENLABS_MODEL_ID`. Restart
+  the dev server after adding them.
+- **Needs the simulation's voice ids in the database.** Each simulation brings its own
+  persona voices: `simulations.call_voice_ids`, a JSON map by call stage
+  (`{"discovery":"…","objections":"…"}`). The column comes from
+  `supabase/2026-12-27-call-voice-and-avatar-ids.sql` (also in `FULL-SETUP.sql`), which
+  stores no ids; they are set with a separate `UPDATE`. A stage with no voice id gets a
+  generic error, and the server log names the stage. The ids never reach the browser.
 - **In the browser console**, each reply logs one `[call-io] turn:` line with the time from
   the student's end of turn to the reply's text and to its first sound.
 
@@ -112,9 +117,12 @@ whose own audio (in step with its lips) is what is heard. `callio=split` stays v
 - **The avatar is woken in the lobby.** A V2 avatar can take minutes to start after a quiet
   period. If it has not arrived 90 seconds after Join, the call does not start and the
   lobby shows "The avatar is still waking up. Wait a minute, then join again."
-- **Needs three more local variables** (names in `.env.example`, values in `.env.local`
-  only): `ATMEE_API_KEY` (one key with the sessions scope, allowed both avatars),
-  `ATMEE_AVATAR_ID_DISCOVERY` and `ATMEE_AVATAR_ID_OBJECTIONS`, besides the five above.
+- **Needs one more local variable** (name in `.env.example`, value in `.env.local` only):
+  `ATMEE_API_KEY` (one key with the sessions scope, allowed every avatar the simulations
+  use), besides the three above.
+- **Needs the simulation's avatar ids in the database:** `simulations.call_avatar_ids`, a
+  JSON map by call stage, from the same SQL file and set the same way as the voice ids. A
+  stage with no avatar id gets a generic error, and the server log names the stage.
 - **In the browser console**, connecting logs
   `[call-io] face: room joined … ms, avatar video … ms`, and a speech whose end the avatar
   did not report logs `[call-io] face: speech end estimated`.

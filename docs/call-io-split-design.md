@@ -141,15 +141,19 @@ No key reaches any response, client code or `NEXT_PUBLIC_` variable.
 
 ### 3. Persona voice ids
 
-A server-only module, `lib/server/call-voice-config.ts`, reads them from the environment,
-one per call stage, plus the model:
+*Changed on 2026-12-27: the voice ids are no longer read from the environment. Each
+simulation holds its own, one per call stage, in `simulations.call_voice_ids`, loaded by
+`lib/server/call-io-access.ts` with the attempt
+(`supabase/2026-12-27-call-voice-and-avatar-ids.sql`).*
 
-- `ELEVENLABS_VOICE_ID_DISCOVERY` (Dana), `ELEVENLABS_VOICE_ID_OBJECTIONS` (Dr. Kim)
+A server-only module, `lib/server/call-voice-config.ts`, reads the rest from the
+environment:
+
 - `ELEVENLABS_MODEL_ID`, optional; the default is the open question 2
 - keys: `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`
 
-A missing value makes the route answer a generic 500 and log which name is missing.
-Nothing is hard-coded and nothing is read in the browser.
+A missing value makes the route answer a generic 500 and log which name, or which stage's
+voice id, is missing. Nothing is hard-coded and nothing is read in the browser.
 
 ### 4. Interruptions
 
@@ -245,7 +249,7 @@ sound. I recommend leaving `lib/call-io-anam.ts` untouched in this task (open qu
 | `lib/call-io-mic.ts` | microphone stream to 16 kHz PCM in 80 ms frames; silence while muted |
 | `public/call-io-mic-worklet.js` | the few lines that hand microphone samples to the page |
 | `lib/server/call-io-access.ts` | the routes' shared checks |
-| `lib/server/call-voice-config.ts` | voice ids and model from the environment |
+| `lib/server/call-voice-config.ts` | the key and model from the environment (the voice ids moved to the simulations table on 2026-12-27) |
 | `app/api/student/call-hearing-pass/route.ts` | the Deepgram pass |
 | `app/api/student/call-speech/route.ts` | the streamed speech |
 | `components/call/VoiceOnlyFace.tsx` | the screen with no face |

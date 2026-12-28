@@ -4,7 +4,8 @@
  * separate call I/O's face). Both run the shared checks (signed out 401, test bypass off
  * 404, a bad body 400, someone else's attempt 404) before anything reaches Atmee. POST
  * starts an avatar-only session in an Atmee-hosted room with the server's key, the stage's
- * avatar and the call's hard limit, and returns only the room's address and token; the
+ * avatar (the attempt's own simulation's, from simulations.call_avatar_ids; a simulation
+ * with none for the stage is refused) and the call's hard limit, and returns only the room's address and token; the
  * session id goes into a cookie the page cannot read, and an earlier session that cookie
  * names is ended first. A warming avatar is answered as 503 with the seconds to wait.
  * DELETE ends the cookie's session at Atmee. No key, avatar id or session id is ever in a
@@ -97,20 +98,29 @@ function atmeeCalls(): Array<{ url: string; init: RequestInit }> {
   return fetchMock.mock.calls.map(([url, init]) => ({ url: String(url), init: (init ?? {}) as RequestInit }));
 }
 
+/** The attempt as the database returns it, with its own simulation's id maps joined. */
+function attemptRow(simulation: unknown): Record<string, unknown> {
+  return { id: "attempt-1", simulation_id: TEMPO_SIMULATION_ID, simulations: simulation };
+}
+
+/** The simulation's ids for the split call, as stored. */
+const SIMULATION_IDS = {
+  call_voice_ids: { discovery: "voice-dana", objections: "voice-kim" },
+  call_avatar_ids: { discovery: "avatar-dana", objections: "avatar-kim" },
+};
+
 let errorLog: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   state.auth.mockReset();
   state.auth.mockResolvedValue({ ok: true, session: { studentId: "student-1" } });
-  state.attempt = { id: "attempt-1", simulation_id: TEMPO_SIMULATION_ID };
+  state.attempt = attemptRow(SIMULATION_IDS);
   state.queries = [];
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () => started());
   vi.stubGlobal("fetch", fetchMock);
   vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
   vi.stubEnv("ATMEE_API_KEY", ATMEE_KEY);
-  vi.stubEnv("ATMEE_AVATAR_ID_DISCOVERY", "avatar-dana");
-  vi.stubEnv("ATMEE_AVATAR_ID_OBJECTIONS", "avatar-kim");
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
   errorLog.mockClear();
 });
@@ -289,22 +299,58 @@ describe("POST: a warming avatar and failures", () => {
     expect((await start()).status).toBe(502);
   });
 
-  it("the key or the avatar id missing on the server, or Atmee unreachable: 500, the variable's name in the log only", async () => {
-    vi.stubEnv("ATMEE_AVATAR_ID_DISCOVERY", "");
+  it("the avatar is the attempt's own simulation's, read from its row", async () => {
+    state.attempt = attemptRow({ call_voice_ids: {}, call_avatar_ids: { discovery: "  avatar-of-this-simulation  " } });
+    expect((await start()).status).toBe(200);
+    expect(JSON.parse(String(atmeeCalls()[0]?.init.body)).avatarId).toBe("avatar-of-this-simulation");
+
+    // The join may come back as a one-row list.
+    fetchMock.mockClear();
+    state.attempt = attemptRow([{ call_avatar_ids: { discovery: "avatar-in-a-list" } }]);
+    await start();
+    expect(JSON.parse(String(atmeeCalls()[0]?.init.body)).avatarId).toBe("avatar-in-a-list");
+  });
+
+  it("a simulation with no avatar for the stage is refused: a generic 500, the stage and the column in the log only", async () => {
+    for (const simulation of [
+      { call_voice_ids: SIMULATION_IDS.call_voice_ids, call_avatar_ids: { objections: "avatar-kim" } },
+      { call_voice_ids: SIMULATION_IDS.call_voice_ids, call_avatar_ids: {} },
+      { call_avatar_ids: { discovery: "   " } },
+      { call_avatar_ids: { discovery: 42 } },
+      { call_avatar_ids: null },
+      {},
+      null,
+      [],
+    ]) {
+      errorLog.mockClear();
+      state.attempt = attemptRow(simulation);
+      const res = await start();
+      expect(res.status, JSON.stringify(simulation)).toBe(500);
+      const text = await res.text();
+      expect(JSON.parse(text)).toEqual({ error: "Could not start the avatar." });
+      expect(text).not.toMatch(/call_avatar_ids|discovery|avatar-/);
+      expect(res.headers.get("set-cookie")).toBeNull();
+      expect(String(errorLog.mock.calls[0]?.[0])).toContain("stage 'discovery'");
+      expect(String(errorLog.mock.calls[0]?.[0])).toContain("simulations.call_avatar_ids");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // The other stage of the same simulation still starts.
+    state.attempt = attemptRow({ call_avatar_ids: { objections: "avatar-kim" } });
+    expect((await start({ body: { attemptId: "attempt-1", stage: "objections" } })).status).toBe(200);
+  });
+
+  it("the key missing on the server, or Atmee unreachable: 500, the variable's name in the log only", async () => {
+    vi.stubEnv("ATMEE_API_KEY", "");
     const res = await start();
     expect(res.status).toBe(500);
     const text = await res.text();
     expect(JSON.parse(text)).toEqual({ error: "Could not start the avatar." });
     expect(text).not.toContain("ATMEE");
-    expect(String(errorLog.mock.calls[0]?.[0])).toContain("ATMEE_AVATAR_ID_DISCOVERY");
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    vi.stubEnv("ATMEE_API_KEY", "");
-    expect((await start()).status).toBe(500);
+    expect(String(errorLog.mock.calls[0]?.[0])).toContain("ATMEE_API_KEY");
     expect(fetchMock).not.toHaveBeenCalled();
 
     vi.stubEnv("ATMEE_API_KEY", ATMEE_KEY);
-    vi.stubEnv("ATMEE_AVATAR_ID_DISCOVERY", "avatar-dana");
     fetchMock.mockRejectedValueOnce(new Error(`getaddrinfo ENOTFOUND with ${ATMEE_KEY}`));
     const down = await start();
     expect(down.status).toBe(500);
@@ -362,5 +408,12 @@ describe("DELETE: ending the avatar session", () => {
     vi.stubEnv("ATMEE_API_KEY", "");
     expect((await end({ cookie: sessionCookie(SESSION_ID) })).status).toBe(500);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("ending needs no avatar id: a session is still ended after the simulation's ids were removed", async () => {
+    state.attempt = attemptRow({ call_voice_ids: {}, call_avatar_ids: {} });
+    fetchMock.mockImplementationOnce(async () => new Response(JSON.stringify({ alreadyEnded: false }), { status: 200 }));
+    const res = await end({ cookie: sessionCookie(SESSION_ID) });
+    expect(await res.json()).toEqual({ ended: true });
   });
 });

@@ -139,9 +139,14 @@ voice writes its 16 kHz sound to the avatar and not to the speakers.
 
 ### 5. Avatar ids
 
-A server-only module, `lib/server/call-face-config.ts`, reads from the environment:
-`ATMEE_API_KEY`, `ATMEE_AVATAR_ID_DISCOVERY` (Dana) and `ATMEE_AVATAR_ID_OBJECTIONS`
-(Dr. Kim). A missing value is a generic 500 with the variable's name in the server log.
+*Changed on 2026-12-27: the avatar ids are no longer read from the environment. Each
+simulation holds its own, one per call stage, in `simulations.call_avatar_ids`, loaded by
+`lib/server/call-io-access.ts` with the attempt
+(`supabase/2026-12-27-call-voice-and-avatar-ids.sql`).*
+
+A server-only module, `lib/server/call-face-config.ts`, reads `ATMEE_API_KEY` from the
+environment. A missing key, or a simulation with no avatar id for the stage, is a generic
+500 with the variable's name, or the stage, in the server log.
 
 ### 6. The call screen
 
@@ -185,7 +190,7 @@ streams and RPC, and no smaller library does that; writing it by hand is not rea
 |---|---|
 | `lib/call-io-atmee.ts` | the face part, its sink, the lobby wake |
 | `components/call/VideoFace.tsx` | the avatar's video and audio on the call screen |
-| `lib/server/call-face-config.ts` | the key and avatar ids from the environment |
+| `lib/server/call-face-config.ts` | the key from the environment (the avatar ids moved to the simulations table on 2026-12-27) |
 | `app/api/student/call-face-session/route.ts` | `POST` start, `DELETE` end |
 | `tests/call-io-atmee.test.ts`, `tests/call-face-session-route.test.ts` | a fake room and fake streams; no network |
 

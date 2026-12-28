@@ -3,11 +3,14 @@
  * POST { attemptId, stage, text } — the persona's speech for the separate call I/O's voice
  * (lib/call-io-elevenlabs.ts). After the shared checks (lib/server/call-io-access.ts: a
  * signed-in student, the test bypass flag, their own Tempo attempt, a call stage) the
- * server asks ElevenLabs' HTTP streaming endpoint for the text in that stage's voice
- * (lib/server/call-voice-config.ts) and passes the sound straight on as it arrives:
- * 16 kHz, one channel, signed 16-bit, little-endian. The browser gets sound only: never
- * the key, the voice id or the model. ElevenLabs' errors are logged here; the browser gets
- * only a generic message. Cancelling the request cancels the speech.
+ * server asks ElevenLabs' HTTP streaming endpoint for the text in that stage's voice and
+ * passes the sound straight on as it arrives: 16 kHz, one channel, signed 16-bit,
+ * little-endian. The voice id is the attempt's own simulation's (simulations.call_voice_ids,
+ * loaded with the checks); the key and the model come from the environment
+ * (lib/server/call-voice-config.ts). The browser gets sound only: never the key, the voice
+ * id or the model. A simulation with no voice for the stage, and ElevenLabs' errors, are
+ * logged here; the browser gets only a generic message. Cancelling the request cancels the
+ * speech.
  */
 
 import { NextResponse } from "next/server";
@@ -43,13 +46,19 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
-    const voice = readCallVoiceConfig(access.stage);
+    const voice = readCallVoiceConfig();
     if (!voice.ok) {
       console.error(`[call-speech] ${voice.missing} is not set.`);
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
     }
+    if (!access.voiceId) {
+      console.error(
+        `[call-speech] the simulation has no voice id for stage '${access.stage}' (simulations.call_voice_ids).`
+      );
+      return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
+    }
 
-    const url = `${ELEVENLABS_SPEECH_URL}/${encodeURIComponent(voice.config.voiceId)}/stream?output_format=${SPEECH_OUTPUT_FORMAT}`;
+    const url = `${ELEVENLABS_SPEECH_URL}/${encodeURIComponent(access.voiceId)}/stream?output_format=${SPEECH_OUTPUT_FORMAT}`;
     const speech = await fetch(url, {
       method: "POST",
       headers: { "xi-api-key": voice.config.apiKey, "Content-Type": "application/json" },

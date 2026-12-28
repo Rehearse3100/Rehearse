@@ -5,7 +5,8 @@
  * student, the test bypass flag, their own Tempo attempt, a call stage).
  *
  * POST { attemptId, stage } — starts an avatar-only session in a room Atmee hosts, with
- * the server-only key and that stage's avatar (lib/server/call-face-config.ts), and
+ * the server-only key (lib/server/call-face-config.ts) and that stage's avatar, which is
+ * the attempt's own simulation's (simulations.call_avatar_ids, loaded with the checks), and
  * returns only { roomUrl, roomToken }: the room's address and the token our side of the
  * call joins it with. The session's hard limit is the call's backstop plus a minute, so
  * Atmee itself ends a session that is never reported as ended. While the avatar is
@@ -26,7 +27,7 @@ import { NextResponse } from "next/server";
 import { anamMaxSessionLengthSeconds, CALL_TIMINGS, type CallPersona } from "@/lib/call-config";
 import type { CallIOStage } from "@/lib/call-io";
 import { checkCallIOAccess } from "@/lib/server/call-io-access";
-import { ATMEE_API_URL, readCallFaceConfig, readCallFaceKey } from "@/lib/server/call-face-config";
+import { ATMEE_API_URL, readCallFaceKey } from "@/lib/server/call-face-config";
 
 export const dynamic = "force-dynamic";
 
@@ -112,14 +113,19 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (!access.ok) {
       return access.response;
     }
-    const { attemptId, stage } = access;
+    const { attemptId, stage, avatarId } = access;
 
-    const face = readCallFaceConfig(stage);
-    if (!face.ok) {
-      console.error(`[call-face-session] ${face.missing} is not set.`);
+    const apiKey = readCallFaceKey();
+    if (!apiKey) {
+      console.error("[call-face-session] ATMEE_API_KEY is not set.");
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
     }
-    const { apiKey, avatarId } = face.config;
+    if (!avatarId) {
+      console.error(
+        `[call-face-session] the simulation has no avatar id for stage '${stage}' (simulations.call_avatar_ids).`
+      );
+      return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
+    }
 
     // One session per browser, attempt and stage: an earlier one (a reload, the lobby's
     // wake-up) is ended before the next starts. If that fails, Atmee's own rules still end it.
