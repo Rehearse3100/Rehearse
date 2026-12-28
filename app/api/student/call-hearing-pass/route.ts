@@ -2,7 +2,8 @@
  * call-hearing-pass/route.ts
  * POST { attemptId, stage } — a short-lived pass for the separate call I/O's hearing
  * (lib/call-io-deepgram.ts). After the shared checks (lib/server/call-io-access.ts: a
- * signed-in student, the test bypass flag, their own Tempo attempt, a call stage) the
+ * signed-in student, the test bypass flag, their own Tempo attempt, a call stage, a place
+ * in the call line, and the rate cap for hearing passes: 429 past it) the
  * server asks Deepgram's token grant endpoint for a 30-second token with the server-only
  * key and returns { token, expiresInSeconds }. The browser opens its stream with the token
  * once; the key never leaves the server. Deepgram's errors are logged here; the browser
@@ -28,7 +29,7 @@ type GrantResponse = { access_token?: unknown; expires_in?: unknown };
  */
 export async function POST(request: Request): Promise<NextResponse> {
   try {
-    const access = await checkCallIOAccess(request);
+    const access = await checkCallIOAccess(request, { action: "call_hearing_pass" });
     if (!access.ok) {
       return access.response;
     }

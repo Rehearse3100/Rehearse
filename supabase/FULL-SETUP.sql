@@ -402,7 +402,27 @@ CREATE TABLE IF NOT EXISTS public.call_places (
   last_seen_at timestamptz NOT NULL,
   admitted_at timestamptz,
   expires_at timestamptz,
+  session_starts integer NOT NULL DEFAULT 0,
   CONSTRAINT call_places_one_per_student UNIQUE (line, student_id)
+);
+
+-- 2026-12-27 (rate limits): how many vendor sessions this Join has started (set back to
+-- 0 at the next Join). Added here too for a database set up before.
+ALTER TABLE public.call_places
+  ADD COLUMN IF NOT EXISTS session_starts integer NOT NULL DEFAULT 0;
+
+-- ── Rate limits (2026-12-27) ─────────────────────────────────────────────────
+-- One row per subject, action and window: how many times it happened in that window
+-- (lib/server/action-limits.ts). Written and read only by the service client. RLS on, no
+-- policies; anon and authenticated have no privileges on it. No cap is stored here: the
+-- caps are in the server's code and are passed to the functions further down.
+CREATE TABLE IF NOT EXISTS public.action_counts (
+  subject text NOT NULL,
+  action text NOT NULL,
+  window_seconds integer NOT NULL,
+  window_start timestamptz NOT NULL,
+  count integer NOT NULL,
+  PRIMARY KEY (subject, action, window_seconds, window_start)
 );
 
 -- ── RLS ──────────────────────────────────────────────────────────────────────
@@ -425,6 +445,7 @@ ALTER TABLE public.data_room_chat_usage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.student_login_failures ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.call_lines ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.call_places ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.action_counts ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Users read own profile" ON public.profiles;
 CREATE POLICY "Users read own profile" ON public.profiles
@@ -575,6 +596,9 @@ REVOKE ALL ON public.call_lines FROM anon, authenticated;
 REVOKE ALL ON public.call_places FROM anon, authenticated;
 GRANT ALL ON public.call_lines TO service_role;
 GRANT ALL ON public.call_places TO service_role;
+-- Rate limits: service role only (after the grant above).
+REVOKE ALL ON public.action_counts FROM anon, authenticated;
+GRANT ALL ON public.action_counts TO service_role;
 
 -- Must follow GRANT SELECT ON ALL TABLES so authenticated cannot read password_hash.
 REVOKE SELECT ON public.students FROM anon, authenticated;
@@ -669,9 +693,11 @@ BEGIN
 
   IF v_place.admitted_at IS NOT NULL THEN
     IF p_is_join THEN
-      -- A new call on a place already held: its maximum length starts again.
+      -- A new call on a place already held: its maximum length and its session starts
+      -- begin again.
       UPDATE public.call_places c
-      SET admitted_at = v_now, expires_at = v_now + make_interval(secs => p_max_seconds)
+      SET admitted_at = v_now, expires_at = v_now + make_interval(secs => p_max_seconds),
+          session_starts = 0
       WHERE c.id = v_place.id;
     END IF;
     RETURN QUERY SELECT 'active'::text, NULL::integer;
@@ -736,6 +762,130 @@ GRANT EXECUTE ON FUNCTION public.claim_call_place TO service_role;
 REVOKE EXECUTE ON FUNCTION public.keep_call_place FROM public;
 REVOKE EXECUTE ON FUNCTION public.keep_call_place FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.keep_call_place TO service_role;
+
+-- ── Rate limits: their functions (2026-12-27) ────────────────────────────────
+-- Counts one action against its caps (shortest window first). Each cap is one atomic
+-- statement: add one only while the count is below the cap. A refused request is not
+-- counted in the window that refused it, nor in any longer one.
+CREATE OR REPLACE FUNCTION public.take_action(
+  p_subject text,
+  p_action text,
+  p_window_seconds integer[],
+  p_max integer[]
+)
+RETURNS TABLE (is_allowed boolean, retry_after_seconds integer, refused_window_seconds integer)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
+  v_now timestamptz := clock_timestamp();
+  v_epoch numeric := extract(epoch FROM v_now);
+  v_window integer;
+  v_start timestamptz;
+  v_count integer;
+BEGIN
+  -- The caller's own finished windows for this action are cleared as it goes.
+  DELETE FROM public.action_counts c
+  WHERE c.subject = p_subject AND c.action = p_action
+    AND c.window_start < v_now - make_interval(secs => 2 * c.window_seconds);
+
+  FOR i IN 1 .. COALESCE(array_length(p_window_seconds, 1), 0) LOOP
+    v_window := p_window_seconds[i];
+    v_start := to_timestamp((floor(v_epoch / v_window) * v_window)::double precision);
+    v_count := NULL;
+    IF p_max[i] >= 1 THEN
+      INSERT INTO public.action_counts AS c (subject, action, window_seconds, window_start, count)
+      VALUES (p_subject, p_action, v_window, v_start, 1)
+      ON CONFLICT (subject, action, window_seconds, window_start)
+      DO UPDATE SET count = c.count + 1 WHERE c.count < p_max[i]
+      RETURNING c.count INTO v_count;
+    END IF;
+    IF v_count IS NULL THEN
+      -- At the cap: refused, with the seconds until this window ends.
+      RETURN QUERY SELECT false,
+        GREATEST(1, ceil(extract(epoch FROM v_start) + v_window - v_epoch)::integer),
+        v_window;
+      RETURN;
+    END IF;
+  END LOOP;
+
+  RETURN QUERY SELECT true, NULL::integer, NULL::integer;
+END;
+$$;
+
+-- The place check for a call route, with the rate check in the same call. A student with
+-- no place is not counted. A refused request still refreshed the place.
+CREATE OR REPLACE FUNCTION public.keep_call_place_limited(
+  p_line text,
+  p_student_id uuid,
+  p_attempt_id uuid,
+  p_stage text,
+  p_stale_seconds integer,
+  p_subject text,
+  p_action text,
+  p_window_seconds integer[],
+  p_max integer[]
+)
+RETURNS TABLE (has_place boolean, is_allowed boolean, retry_after_seconds integer, refused_window_seconds integer)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+BEGIN
+  IF NOT public.keep_call_place(p_line, p_student_id, p_attempt_id, p_stage, p_stale_seconds) THEN
+    RETURN QUERY SELECT false, false, NULL::integer, NULL::integer;
+    RETURN;
+  END IF;
+  RETURN QUERY
+    SELECT true, t.is_allowed, t.retry_after_seconds, t.refused_window_seconds
+    FROM public.take_action(p_subject, p_action, p_window_seconds, p_max) t;
+END;
+$$;
+
+-- The place check for a route that starts a vendor session. With p_is_start false it only
+-- asks "may one more start?"; with true it also counts the start. One statement either
+-- way, and like keep_call_place it refreshes the place.
+CREATE OR REPLACE FUNCTION public.use_call_session(
+  p_line text,
+  p_student_id uuid,
+  p_attempt_id uuid,
+  p_stage text,
+  p_stale_seconds integer,
+  p_max_starts integer,
+  p_is_start boolean
+)
+RETURNS boolean
+LANGUAGE sql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+  WITH used AS (
+    UPDATE public.call_places c
+    SET last_seen_at = clock_timestamp(),
+        session_starts = c.session_starts + CASE WHEN p_is_start THEN 1 ELSE 0 END
+    WHERE c.line = p_line
+      AND c.student_id = p_student_id
+      AND c.attempt_id = p_attempt_id
+      AND c.stage = p_stage
+      AND c.admitted_at IS NOT NULL
+      AND c.expires_at > clock_timestamp()
+      AND c.last_seen_at >= clock_timestamp() - make_interval(secs => p_stale_seconds)
+      AND c.session_starts < p_max_starts
+    RETURNING 1
+  )
+  SELECT EXISTS (SELECT 1 FROM used);
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.take_action FROM public;
+REVOKE EXECUTE ON FUNCTION public.take_action FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.take_action TO service_role;
+REVOKE EXECUTE ON FUNCTION public.keep_call_place_limited FROM public;
+REVOKE EXECUTE ON FUNCTION public.keep_call_place_limited FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.keep_call_place_limited TO service_role;
+REVOKE EXECUTE ON FUNCTION public.use_call_session FROM public;
+REVOKE EXECUTE ON FUNCTION public.use_call_session FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.use_call_session TO service_role;
 
 -- ── Storage: onboarding videos (public bucket) ───────────────────────────────
 INSERT INTO storage.buckets (id, name, public)
@@ -882,7 +1032,8 @@ SELECT
         'data_room_chat_usage',
         'student_login_failures',
         'call_lines',
-        'call_places'
+        'call_places',
+        'action_counts'
       ])
   ) AS expected_tables_present,
   EXISTS (

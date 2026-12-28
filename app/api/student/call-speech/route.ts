@@ -2,7 +2,8 @@
  * call-speech/route.ts
  * POST { attemptId, stage, text } — the persona's speech for the separate call I/O's voice
  * (lib/call-io-elevenlabs.ts). After the shared checks (lib/server/call-io-access.ts: a
- * signed-in student, the test bypass flag, their own Tempo attempt, a call stage) the
+ * signed-in student, the test bypass flag, their own Tempo attempt, a call stage, a place
+ * in the call line, and the rate cap for speech: 429 past it) the
  * server asks ElevenLabs' HTTP streaming endpoint for the text in that stage's voice and
  * passes the sound straight on as it arrives: 16 kHz, one channel, signed 16-bit,
  * little-endian. The voice id is the attempt's own simulation's (simulations.call_voice_ids,
@@ -33,7 +34,7 @@ const GENERIC_ERROR = "Could not speak the reply.";
  */
 export async function POST(request: Request): Promise<Response> {
   try {
-    const access = await checkCallIOAccess(request);
+    const access = await checkCallIOAccess(request, { action: "call_speech" });
     if (!access.ok) {
       return access.response;
     }

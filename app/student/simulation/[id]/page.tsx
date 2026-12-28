@@ -164,7 +164,7 @@ export default async function StudentSimulationPage({
     redirect(`/student/simulation/${params.id}/complete?attempt=${attempt.id}`);
   }
 
-  // Local-dev Tempo gate bypass (all 5 stages) — single helper, pass as prop.
+  // Tempo gate bypass (all 5 stages; on in the live deployment too, not local only) — single helper, pass as prop.
   // Never NEXT_PUBLIC_; client code must never read this env var.
   const testBypass = isGateBypassEnabled();
   // The live calls' I/O: the separate plugs only for a tester who asks (?callio=split).

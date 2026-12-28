@@ -13,8 +13,10 @@
  * complete-stage advances), the attempt is completed, or the stage already has its saved
  * score (stage_scores), 409 when the student holds no place in the waiting line for this
  * call (lib/server/call-places.ts: the check runs alongside the attempt lookup, so it adds
- * no wait to a turn, and it refreshes the place, so every turn is a heartbeat), 500
- * otherwise. The local test bypass (TEMPO_TEST_BYPASS_GATES,
+ * no wait to a turn, and it refreshes the place, so every turn is a heartbeat), 429 past
+ * the turn's rate cap (lib/server/action-limits.ts; checked inside that same database
+ * call, so it adds no round trip), 500
+ * otherwise. The test bypass (TEMPO_TEST_BYPASS_GATES,
  * whose ?teststage= jumps open any stage) skips the stage check. No error ever carries
  * OpenAI's or Supabase's text; the brain turns a failed model call into a fallback line.
  */
@@ -25,6 +27,7 @@ import { requireStudentApi } from "@/lib/api-auth";
 import type { CallPersona, CallTurnErrorResponse, CallTurnResponse } from "@/lib/call-config";
 import { CALL_PLACE_ENDED_MESSAGE } from "@/lib/call-place";
 import { ATTEMPT_STATUS, TEMPO_SIMULATION_ID } from "@/lib/constants";
+import { limitedResponse } from "@/lib/server/action-limits";
 import { parseCallTurn, runCallTurn } from "@/lib/server/call-brain";
 import { keepCallPlace } from "@/lib/server/call-places";
 import { createServiceClient } from "@/lib/supabase/server";
@@ -76,18 +79,17 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     const supabase = createServiceClient();
     // The place check (which also refreshes the place) runs alongside the attempt lookup.
-    const [{ data: attempt, error: attemptError }, hasPlace] = await Promise.all([
+    const [{ data: attempt, error: attemptError }, place] = await Promise.all([
       supabase
         .from("attempts")
         .select("id, simulation_id, status, current_stage")
         .eq("id", attemptId)
         .eq("student_id", auth.session.studentId)
         .maybeSingle(),
-      keepCallPlace({
-        studentId: auth.session.studentId,
-        attemptId,
-        stage: PERSONA_STAGES[parsed.turn.persona],
-      }),
+      keepCallPlace(
+        { studentId: auth.session.studentId, attemptId, stage: PERSONA_STAGES[parsed.turn.persona] },
+        "call_turn"
+      ),
     ]);
     if (attemptError) {
       console.error("[call-turn] attempt lookup failed:", attemptError);
@@ -95,9 +97,12 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (attemptError || !attempt || attempt.simulation_id !== TEMPO_SIMULATION_ID) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
     }
-    // No turn without a place in the waiting line.
-    if (!hasPlace) {
+    // No turn without a place in the waiting line, and none past the rate cap.
+    if (!place.hasPlace) {
       return NextResponse.json({ error: CALL_PLACE_ENDED_MESSAGE }, { status: 409 });
+    }
+    if (place.refusal) {
+      return limitedResponse("call_turn", place.refusal);
     }
 
     // The call must be the stage the attempt is on, and that stage not already completed.

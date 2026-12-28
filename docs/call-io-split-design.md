@@ -301,6 +301,9 @@ No new npm dependency: the browser's WebSocket, fetch and Web Audio, and the ser
 9. **Scope of "testers":** the bypass flag is local-only today, so this call is reachable
    only on a machine with that flag. Opening it wider is a later decision and a different
    switch.
+   **Correction (2026-12-28):** that was wrong. The flag is on in the live Vercel
+   deployment, so `?callio=split` and `?callio=split-face` work on the live site for every
+   signed-in student (`docs/tempo-test-bypass.md`).
 
 ---
 

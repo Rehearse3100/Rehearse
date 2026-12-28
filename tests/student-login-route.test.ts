@@ -2,7 +2,7 @@
  * student-login-route.test.ts
  * POST /api/student/login (app/api/student/login/route.ts) with the failed-login
  * limits (lib/student-login-limits.ts): an unknown username and a wrong password
- * get the same reply; after 10 failures per username or 30 per IP in 15 minutes the
+ * get the same reply; after 10 failures per username or 300 per IP in 15 minutes the
  * next attempt gets 429 (even with the right password) and isn't recorded; a
  * successful login records nothing; the check fails open when the table can't be
  * read. Fake database, mocked password check and session; no network, no live
@@ -160,6 +160,15 @@ describe("the failed-login limits", () => {
     }
     expect((await login("sam", "right-password")).status).toBe(429);
     expect((await login("sam", "right-password", "192.0.2.99")).status).toBe(200);
+  });
+
+  it("the cap per IP is 300, so a class behind one address is not locked out by its own typing mistakes", async () => {
+    expect(LOGIN_FAILURES_PER_IP_MAX).toBe(300);
+    // Thirty wrong passwords from one address (the old cap), each for a different student.
+    for (let i = 0; i < 30; i += 1) {
+      expect((await login(`student-${i}`, "x")).status).toBe(401);
+    }
+    expect((await login("sam", "right-password")).status).toBe(200);
   });
 
   it("failures older than the window don't count", async () => {

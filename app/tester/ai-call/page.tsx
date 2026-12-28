@@ -6,17 +6,21 @@
  * and a switch that turns on the Anam avatar and voice (POST /tester/ai-call/api/session,
  * in api/session/ here, for the token, then @anam-ai/js-sdk in the browser).
  *
- * TO REMOVE IT: delete app/tester/ai-call/, delete tests/tester-ai-call-isolation.test.ts,
- * and delete the one "AI call test" option in app/student/dashboard/TestShortcutsDropdown.tsx
+ * TO REMOVE IT: delete app/tester/ai-call/, delete tests/tester-ai-call-isolation.test.ts
+ * and tests/tester-ai-call-routes.test.ts, and delete the one "AI call test" option in app/student/dashboard/TestShortcutsDropdown.tsx
  * (the option and the one onChange branch that opens this page). The shared call brain it
  * uses (lib/call-config.ts, lib/server/call-brain.ts and what they import) stays.
  *
  * It stands apart on purpose: from the project, this folder imports only lib/call-config.ts
- * (timings and wire types, client-safe) and lib/server/call-brain.ts (server routes only),
- * nothing outside app/tester/ imports from it, and it talks to the app only over HTTP with
- * fetch. tests/tester-ai-call-isolation.test.ts checks both directions. Nothing here
- * writes to the database or uses a project endpoint: the avatar's session token comes
- * from the tester's own api/session route, with no sign-in and no attempt id.
+ * (timings and wire types, client-safe), lib/server/call-brain.ts (server routes only) and,
+ * in its two routes, the student sign-in check and the rate limits (lib/api-auth.ts,
+ * lib/server/action-limits.ts). Nothing outside app/tester/ imports from it but its own
+ * route test, and it talks to the app only over HTTP with fetch.
+ * tests/tester-ai-call-isolation.test.ts checks both directions. Nothing here uses a
+ * project endpoint: the avatar's session token comes from the tester's own api/session
+ * route, with no attempt id. The tester flag is on in the live deployment too, so both
+ * routes need a signed-in student and are rate-limited; the only thing they write is that
+ * count.
  *
  * Server component: with tester mode off it is a 404. The check is a copy of
  * isGateBypassEnabled() in lib/tempo-test-bypass.ts (copied, not imported).

@@ -13,12 +13,22 @@
  * (icp, openingMessageReview, prospectingScore) and never into the response. Its badges
  * are decided by code from the opening-message review in the same save (badges_status
  * 'done'), with no AI badge grading; they stay 'pending' only while that review is
- * pending. Every other stage keeps the browser's score and feedback as before.
+ * pending. Every other Tempo stage is saved as 0 with a fixed sentence until it is scored
+ * on the server: the score and feedback the browser sends are ignored for Tempo.
+ *
+ * A stage is submitted once (docs/rate-limits-design.md): a request for a stage that
+ * already has its score is answered from what is saved (the same fields as the first
+ * answer), with nothing graded, written or moved, so a repeat can never replace a score;
+ * a stage the attempt has not reached is 403; a second request while the first is being
+ * saved is 429 and asked again by the page; and submissions are rate-limited per student
+ * (429; lib/server/action-limits.ts). With the tester flag on, whose stage jumps submit
+ * stages again and out of order on purpose, the first two rules are skipped.
  */
 
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import { readIcpNoteView } from "@/lib/icp-note";
+import { stageSubject, studentSubject, takeAction } from "@/lib/server/action-limits";
 import { TEMPO_PROSPECTING_SCORING } from "@/lib/server/scoring/rubrics/tempo-prospecting";
 import {
   decideProspectingBadges,
@@ -33,10 +43,25 @@ import { isTempoAttempt, readJoinedSimulationTitle } from "@/lib/tempo-attempt";
 import { buildTempoBadgeInputs } from "@/lib/tempo-badge-inputs";
 import { detectTempoBadges } from "@/lib/tempo-badges";
 import { convertLead } from "@/lib/tempo-lead-conversion";
-import type { SimulationStage } from "@/types";
+import { isGateBypassEnabled } from "@/lib/tempo-test-bypass";
+import { STAGE_ORDER, type SimulationStage } from "@/types";
 
 /** Tempo Prospecting's Submit waits for the AI grading (the ICP once more if pending, and the opening message). */
 export const maxDuration = 60;
+
+/** What a Tempo stage is saved with until it is scored on the server: never the browser's numbers. */
+const TEMPO_UNSCORED_STAGE = { score: 0, feedback: "Submitted — scoring coming soon" } as const;
+const STAGE_NOT_OPEN_ERROR = "This stage is not open on your attempt.";
+
+/**
+ * True when `stage` comes after the stage the attempt is on (a new attempt's "lead_gen"
+ * counts as Prospecting, which is submitted while the attempt still reads lead_gen).
+ */
+function isStageAhead(stage: SimulationStage, currentStage: unknown): boolean {
+  const current = currentStage === "lead_gen" ? "prospecting" : currentStage;
+  const reached = STAGE_ORDER.indexOf(current as SimulationStage);
+  return reached >= 0 && STAGE_ORDER.indexOf(stage) > reached;
+}
 
 type CompleteStageBody = {
   attemptId?: string;
@@ -73,23 +98,62 @@ export async function POST(request: Request): Promise<NextResponse> {
     const { attemptId, stage, score, feedback, transcript } = body;
     const clientScore = score !== undefined && feedback ? { score, feedback } : null;
 
-    // Score and feedback come from the browser for every stage but Tempo Prospecting,
-    // which is only known once the attempt is loaded.
-    if (!attemptId || !stage || transcript === undefined || (stage !== "prospecting" && !clientScore)) {
+    // Whether a score from the browser is needed (never for Tempo) is only known once the
+    // attempt is loaded.
+    if (!attemptId || !stage || transcript === undefined) {
       return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
     }
 
     const supabase = createServiceClient();
 
-    const { data: attempt } = await supabase
-      .from("attempts")
-      .select("id, student_id, stage_data, class_id, simulation_id, simulations(title)")
-      .eq("id", attemptId)
-      .eq("student_id", auth.session.studentId)
-      .single();
+    // Beside the attempt lookup: the stage's saved score, if it has one, and the
+    // student's rate cap on submitting.
+    const [{ data: attempt }, { data: savedScore, error: savedScoreError }, limit] = await Promise.all([
+      supabase
+        .from("attempts")
+        .select("id, student_id, stage_data, class_id, simulation_id, current_stage, total_score, simulations(title)")
+        .eq("id", attemptId)
+        .eq("student_id", auth.session.studentId)
+        .single(),
+      supabase.from("stage_scores").select("badges_status").eq("attempt_id", attemptId).eq("stage", stage).maybeSingle(),
+      takeAction(studentSubject(auth.session.studentId), "stage_submit"),
+    ]);
 
     if (!attempt) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+    if (!limit.ok) {
+      return limit.response;
+    }
+    if (savedScoreError) {
+      console.error("[complete-stage] saved score lookup failed:", savedScoreError);
+      return NextResponse.json({ error: "Could not save stage progress." }, { status: 500 });
+    }
+
+    // The tester flag's stage jumps submit stages again and out of order on purpose, so
+    // these two rules are skipped with it on (as call-turn skips its stage check).
+    if (!isGateBypassEnabled()) {
+      // Once only: a stage that already has its score is answered from what is saved.
+      // Nothing is graded, written or moved, so a score can never be replaced by a repeat.
+      if (savedScore) {
+        const totalScore = typeof attempt.total_score === "number" ? attempt.total_score : 0;
+        return NextResponse.json({
+          nextStage: getNextStage(stage) ?? "results",
+          totalScore,
+          ...(savedScore.badges_status === "pending" ? { badgesPending: true } : {}),
+        });
+      }
+      // A stage the attempt has not reached yet is refused.
+      if (isStageAhead(stage, attempt.current_stage)) {
+        return NextResponse.json({ error: STAGE_NOT_OPEN_ERROR }, { status: 403 });
+      }
+    }
+
+    // One save at a time per attempt and stage: a request sent while the first is still
+    // being saved waits (the page asks again and then gets the stored answer above).
+    const saving = await takeAction(stageSubject(attemptId, stage), "stage_saving");
+    if (!saving.ok) {
+      return saving.response;
     }
 
     // Tempo is decided from the DB row, never the request.
@@ -99,7 +163,9 @@ export async function POST(request: Request): Promise<NextResponse> {
       readJoinedSimulationTitle(attempt.simulations)
     );
     let stageData = (attempt.stage_data ?? {}) as Record<string, unknown>;
-    let stageScore = clientScore;
+    // Tempo: the score and feedback the browser sends are ignored. Until a stage is scored
+    // on the server it is saved as 0 with the fixed sentence (Prospecting is scored below).
+    let stageScore = isTempo ? TEMPO_UNSCORED_STAGE : clientScore;
     // Set only for Tempo stages (legacy rows keep today's six columns).
     let badgesStatus: "pending" | "done" | null = null;
     let badgesEarned: string[] = [];

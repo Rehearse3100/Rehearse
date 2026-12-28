@@ -9,8 +9,10 @@
  * transcript. A systemPrompt in the body is ignored. The live call personas (Dana and
  * Dr. Kim: CALL_PERSONAS in lib/call-config.ts) get 400: their turns go to
  * /api/student/call-turn. History keeps only user and assistant turns, the latest 60;
- * every message and the new one are at most 2,000 characters. An unexpected error is
- * logged on the server; the browser gets only a generic message.
+ * every message and the new one are at most 2,000 characters. Messages are rate-limited
+ * per student (429; lib/server/action-limits.ts), checked beside the attempt lookup. An
+ * unexpected error, or a missing server setting, is logged on the server; the browser
+ * gets only a generic message.
  */
 
 import { NextResponse } from "next/server";
@@ -21,6 +23,7 @@ import { cleanChatHistory } from "@/lib/chat-history";
 import { parseChatPersona, parseLegacyChatStage, type LegacyChatStage } from "@/lib/chat-personas";
 import { CHAT_MAX_MESSAGE_CHARS, MAX_TOKENS } from "@/lib/constants";
 import { CHAT_SYSTEM_PROMPT } from "@/lib/persona";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import { buildPersonaSystemPrompt, type PersonaPromptContext } from "@/lib/server/persona-prompts";
 import { createServiceClient } from "@/lib/supabase/server";
 import type { ChatRequestBody } from "@/types";
@@ -44,7 +47,8 @@ export async function POST(req: Request): Promise<NextResponse> {
   try {
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) {
-      return NextResponse.json({ error: "OPENAI_API_KEY not configured." }, { status: 500 });
+      console.error("[/api/chat] OPENAI_API_KEY is not configured");
+      return NextResponse.json({ error: "Failed to generate response" }, { status: 500 });
     }
 
     const body = (await req.json()) as ChatRequestBody;
@@ -78,14 +82,21 @@ export async function POST(req: Request): Promise<NextResponse> {
     }
 
     const supabase = createServiceClient();
-    const { data: attempt, error: attemptError } = await supabase
-      .from("attempts")
-      .select("id, simulation_id")
-      .eq("id", attemptId)
-      .eq("student_id", auth.session.studentId)
-      .maybeSingle();
+    // The rate check runs beside the attempt lookup, so a reply waits no longer for it.
+    const [{ data: attempt, error: attemptError }, limit] = await Promise.all([
+      supabase
+        .from("attempts")
+        .select("id, simulation_id")
+        .eq("id", attemptId)
+        .eq("student_id", auth.session.studentId)
+        .maybeSingle(),
+      takeAction(studentSubject(auth.session.studentId), "chat_message"),
+    ]);
     if (attemptError || !attempt) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+    if (!limit.ok) {
+      return limit.response;
     }
 
     // A legacy simulation's persona is its own prompt from the database; at

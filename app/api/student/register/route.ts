@@ -1,6 +1,8 @@
 /**
  * register/route.ts
  * POST /api/student/register — create student account; class join code is optional.
+ * Sign-ups are rate-limited per client address (429; lib/server/action-limits.ts), with a
+ * cap high enough for a whole class behind one address.
  */
 
 import { NextResponse } from "next/server";
@@ -13,7 +15,9 @@ import {
   USERNAME_REGEX,
 } from "@/lib/constants";
 import { hashPassword } from "@/lib/password";
+import { addressSubject, takeAction } from "@/lib/server/action-limits";
 import { enrollStudentInClass, enrollStudentInDefaultClass } from "@/lib/student-enrollment";
+import { clientIpHash } from "@/lib/student-login-limits";
 import { createStudentSession } from "@/lib/student-session";
 import { createServiceClient } from "@/lib/supabase/server";
 
@@ -56,6 +60,16 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     if (!displayName) {
       return NextResponse.json({ error: "Display name is required." }, { status: 400 });
+    }
+
+    // Sign-ups are capped per client address (there is no student to count yet). A request
+    // with no address is not counted, as in the login limits.
+    const addressHash = clientIpHash(request);
+    if (addressHash) {
+      const limit = await takeAction(addressSubject(addressHash), "sign_up");
+      if (!limit.ok) {
+        return limit.response;
+      }
     }
 
     const supabase = createServiceClient();

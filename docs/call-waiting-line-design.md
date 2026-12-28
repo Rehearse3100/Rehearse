@@ -5,8 +5,16 @@ Status: sections 1 to 9 are the design as written in Part A, before anything was
 recommended answers to the open questions were accepted on 2026-12-27;
 section 10 records them, and section 11 records the one change made with the go-ahead for
 Part B (the place check is also a heartbeat). Part B is built: section 12 says what
-differs from the design and why. Nothing is committed and no SQL has been run on the live
-database.
+differs from the design and why.
+
+**Correction (2026-12-28):** this note treats the tester flag as local only, and so treats
+`live` as the real site's line and `test` as a local tester's. That is wrong: the flag is
+on in the live Vercel deployment. While it is, the live site's calls are on the `test`
+line, and a local server with the flag on shares that line with it. The rate limits built
+afterwards (`docs/rate-limits-design.md`) also changed two things described here:
+`keepCallPlace` now takes the route's action and makes one database call for place and
+rate (`keep_call_place_limited`), and a Join allows three vendor session starts
+(`call_places.session_starts`, `use_call_session`).
 
 Scope: the two live calls (Discovery and Objections). Negotiation, the rubric, the scores,
 the call brain and rate limits are not touched.

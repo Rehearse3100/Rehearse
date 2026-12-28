@@ -27,6 +27,14 @@ vi.mock("@/lib/api-auth", () => ({
   requireStudentApi: vi.fn(async () => ({ ok: true, session: { studentId: "student-1" } })),
 }));
 
+/** The rate limiter (lib/server/action-limits.ts): lets the restart through unless a test says otherwise. */
+const limiter = vi.hoisted(() => ({ takeAction: vi.fn() }));
+
+vi.mock("@/lib/server/action-limits", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/action-limits")>()),
+  takeAction: limiter.takeAction,
+}));
+
 vi.mock("@/lib/supabase/server", () => ({
   createServiceClient: () => ({
     from(table: string) {
@@ -85,6 +93,8 @@ async function restart(): Promise<{ status: number; body: unknown }> {
 beforeEach(() => {
   state.writes = [];
   state.deleteErrors = {};
+  limiter.takeAction.mockReset();
+  limiter.takeAction.mockResolvedValue({ ok: true });
 });
 
 describe("restart", () => {
@@ -131,5 +141,39 @@ describe("restart", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     expect((await restart()).status).toBe(200);
     warnSpy.mockRestore();
+  });
+});
+
+describe("restart: what the browser is told when something fails", () => {
+  it.each([
+    ["stage_scores", "Could not clear stage progress."],
+    ["crm_log_entries", "Could not clear CRM logs."],
+    ["crm_account_notes", "Could not clear CRM account notes."],
+    ["crm_contact_notes", "Could not clear CRM contact notes."],
+    ["crm_leads", "Could not clear CRM leads."],
+  ])("clearing %s fails: a generic sentence, and none of the database's own text", async (table, sentence) => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    state.deleteErrors[table] = { code: "XX000", message: "secret internal detail: permission denied for relation" };
+    const { status, body } = await restart();
+    expect(status).toBe(500);
+    expect(body).toEqual({ error: sentence });
+    expect(JSON.stringify(body)).not.toContain("secret");
+    // The detail is in the server log.
+    expect(errorSpy).toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+});
+
+describe("restart: the rate cap", () => {
+  it("asks the limiter for the student as \"restart\"; refused, nothing is cleared", async () => {
+    limiter.takeAction.mockResolvedValue({
+      ok: false,
+      response: new Response(JSON.stringify({ error: "You've done this a lot in the last hour. Please try again in a little while.", retryAfterSeconds: 300 }), { status: 429 }),
+    });
+    const { status, body } = await restart();
+    expect(status).toBe(429);
+    expect(body).toEqual({ error: "You've done this a lot in the last hour. Please try again in a little while.", retryAfterSeconds: 300 });
+    expect(limiter.takeAction.mock.calls).toEqual([["student:student-1", "restart"]]);
+    expect(state.writes).toEqual([]);
   });
 });

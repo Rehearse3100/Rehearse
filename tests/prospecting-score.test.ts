@@ -12,7 +12,8 @@
  * - the weighted Prospecting score (combineMarks, buildProspectingScore), a missing part
  *   included;
  * - complete-stage: Tempo Prospecting graded and scored on the server (a still-pending ICP
- *   graded once more first), the browser's score ignored there and honoured elsewhere,
+ *   graded once more first), the browser's score ignored for every Tempo stage (the other
+ *   Tempo stages are saved as 0 with a fixed sentence) and honoured only outside Tempo,
  *   and a response that carries no marks or breakdown;
  * - the Prospecting badges, decided by code from the opening-message review (each rule
  *   earned and not, the Build Your Agent badges never), saved with the score at submit
@@ -70,6 +71,12 @@ const state = vi.hoisted(() => ({
   leads: [] as Array<Record<string, unknown>>,
   directory: [] as Array<Record<string, unknown>>,
   savedScore: 0,
+  /** The stage's saved row as complete-stage's once-only lookup sees it (null: not submitted yet). */
+  stageRow: null as Record<string, unknown> | null,
+  /** The rate limiter (lib/server/action-limits.ts): lets everything through unless a test says otherwise. */
+  takeAction: vi.fn(),
+  /** The error the crm_leads "selected" update answers with, when a test needs one. */
+  leadUpdateError: null as Record<string, unknown> | null,
   /** stage_scores.transcript, as grade-badges claims it. */
   savedTranscript: "",
   answers: {} as Answers,
@@ -84,6 +91,11 @@ vi.mock("openai", () => ({
 
 vi.mock("@/lib/api-auth", () => ({
   requireStudentApi: vi.fn(async () => ({ ok: true, session: { studentId: "student-1" } })),
+}));
+
+vi.mock("@/lib/server/action-limits", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/action-limits")>()),
+  takeAction: state.takeAction,
 }));
 
 vi.mock("@/lib/tempo-lead-conversion", async (importOriginal) => ({
@@ -102,7 +114,10 @@ vi.mock("@/lib/tempo-badge-inputs", () => ({
 }));
 
 /** The fake database's answer to one query (updates to attempts are applied to the row). */
-function respond(query: Query): { data: unknown; error: null } {
+function respond(query: Query): { data: unknown; error: unknown } {
+  if (query.table === "crm_leads" && query.op === "update" && query.values?.status === "selected") {
+    return { data: null, error: state.leadUpdateError };
+  }
   if (query.table === "attempts" && query.op === "update") {
     state.attempt = { ...state.attempt, ...query.values };
     return { data: null, error: null };
@@ -135,6 +150,10 @@ function respond(query: Query): { data: unknown; error: null } {
       state.savedScore = query.values.score;
     }
     return { data: null, error: null };
+  }
+  if (query.table === "stage_scores" && query.columns === "badges_status") {
+    // complete-stage asking whether the stage is already submitted.
+    return { data: state.stageRow, error: null };
   }
   if (query.table === "stage_scores") {
     return { data: [{ score: state.savedScore }], error: null };
@@ -333,6 +352,10 @@ const savedStageData = (): Record<string, unknown> => (state.attempt.stage_data 
 beforeEach(() => {
   state.queries = [];
   state.savedScore = 0;
+  state.stageRow = null;
+  state.leadUpdateError = null;
+  state.takeAction.mockReset();
+  state.takeAction.mockResolvedValue({ ok: true });
   state.savedTranscript = "";
   vi.mocked(detectTempoBadges).mockClear();
   state.directory = DIRECTORY;
@@ -698,14 +721,25 @@ describe("complete-stage: Tempo Prospecting is graded and scored on the server",
   });
 });
 
-describe("complete-stage: every other stage keeps the browser's score", () => {
-  it("Tempo Presentation: the browser's score and feedback are saved as before, nothing is graded", async () => {
-    state.attempt = { id: "attempt-1", student_id: "student-1", ...TEMPO, stage_data: { icp: GRADED_ICP } };
-    const res = await postComplete({ attemptId: "attempt-1", stage: "presentation", score: 42, feedback: "Browser feedback.", transcript: "{}" });
-    expect(await res.json()).toEqual({ nextStage: "objections", totalScore: 42, badgesPending: true });
-    expect(upsertedRow()).toMatchObject({ score: 42, feedback: "Browser feedback." });
-    expect(state.create).not.toHaveBeenCalled();
-    expect(savedStageData()).toEqual({ icp: GRADED_ICP });
+describe("complete-stage: the other stages", () => {
+  it.each(["discovery", "presentation", "objections", "close"] as const)(
+    "Tempo %s: the browser's score and feedback are ignored; 0 and the fixed sentence are saved, nothing is graded",
+    async (stage) => {
+      state.attempt = { id: "attempt-1", student_id: "student-1", ...TEMPO, stage_data: { icp: GRADED_ICP } };
+      const res = await postComplete({ attemptId: "attempt-1", stage, score: 9999, feedback: "Browser feedback.", transcript: "{}" });
+      expect(res.status).toBe(200);
+      expect((await res.json()) as Record<string, unknown>).toMatchObject({ totalScore: 0, badgesPending: true });
+      expect(upsertedRow()).toMatchObject({ score: 0, feedback: "Submitted — scoring coming soon" });
+      expect(state.create).not.toHaveBeenCalled();
+      expect(savedStageData()).toEqual({ icp: GRADED_ICP });
+    }
+  );
+
+  it("Tempo: a request with no score or feedback at all is saved the same way", async () => {
+    state.attempt = { id: "attempt-1", student_id: "student-1", ...TEMPO, stage_data: {} };
+    const res = await postComplete({ attemptId: "attempt-1", stage: "presentation", transcript: "{}" });
+    expect(res.status).toBe(200);
+    expect(upsertedRow()).toMatchObject({ score: 0, feedback: "Submitted — scoring coming soon" });
   });
 
   it("legacy Prospecting: the browser's score is saved as before, nothing is graded", async () => {
@@ -717,7 +751,7 @@ describe("complete-stage: every other stage keeps the browser's score", () => {
     expect(savedStageData()).toEqual({});
   });
 
-  it("a missing score is still refused outside Tempo Prospecting", async () => {
+  it("a missing score is still refused outside Tempo", async () => {
     state.attempt = { id: "attempt-1", student_id: "student-1", ...LEGACY, stage_data: {} };
     for (const body of [prospectingBody(), { attemptId: "attempt-1", stage: "presentation", transcript: "{}" }]) {
       const res = await postComplete(body);
@@ -997,5 +1031,181 @@ describe("grade-badges: Tempo Prospecting makes no AI badge call", () => {
     expect(detectTempoBadges).not.toHaveBeenCalled();
     expect(savedStageData().prospectingScore).toMatchObject({ score: 80, missing: ["openingMessage"] });
     expect(badgeSave()).toEqual({ badges_earned: [], badges_status: "done", score: 80 });
+  });
+});
+
+// ── A stage is submitted once (docs/rate-limits-design.md) ───
+
+describe("complete-stage: a stage is submitted once", () => {
+  const PRESENTATION = { attemptId: "attempt-1", stage: "presentation", score: 9999, feedback: "Forged.", transcript: "{}" };
+  /** A Tempo attempt on a stage, with the total it has so far. */
+  const attemptOn = (currentStage: string, totalScore = 0): Record<string, unknown> => ({
+    id: "attempt-1",
+    student_id: "student-1",
+    ...TEMPO,
+    stage_data: { icp: GRADED_ICP },
+    current_stage: currentStage,
+    total_score: totalScore,
+  });
+  /** The 429 the limiter answers with. */
+  const refused = async (action: "stage_submit" | "stage_saving"): Promise<{ ok: false; response: Response }> => {
+    const limits = await vi.importActual<typeof import("@/lib/server/action-limits")>("@/lib/server/action-limits");
+    return { ok: false, response: limits.limitedResponse(action, { retryAfterSeconds: 12, windowSeconds: action === "stage_saving" ? 90 : 600 }) };
+  };
+  const wrote = (): boolean => state.queries.some((query) => query.op !== "select");
+
+  it("a stage that already has its score is answered from what is saved: nothing graded, written or moved", async () => {
+    state.attempt = attemptOn("objections", 37);
+    state.stageRow = { badges_status: "done" };
+    const res = await postComplete(PRESENTATION);
+    expect(res.status).toBe(200);
+    // The first answer's fields, from the saved state: never the forged score.
+    expect(await res.json()).toEqual({ nextStage: "objections", totalScore: 37 });
+    expect(wrote()).toBe(false);
+    expect(state.create).not.toHaveBeenCalled();
+    expect(state.attempt.current_stage).toBe("objections");
+  });
+
+  it("its badges still pending: the stored answer says so, so the page finishes the grading", async () => {
+    state.attempt = attemptOn("objections", 37);
+    state.stageRow = { badges_status: "pending" };
+    expect(await (await postComplete(PRESENTATION)).json()).toEqual({ nextStage: "objections", totalScore: 37, badgesPending: true });
+    expect(wrote()).toBe(false);
+  });
+
+  it("Tempo Prospecting sent again: no model is called and the score stays", async () => {
+    state.attempt = attemptOn("discovery", 61);
+    state.stageRow = { badges_status: "done" };
+    const res = await postComplete(prospectingBody());
+    expect(await res.json()).toEqual({ nextStage: "discovery", totalScore: 61 });
+    expect(state.create).not.toHaveBeenCalled();
+    expect(wrote()).toBe(false);
+  });
+
+  it("the last stage sent again: the stored answer points at the results", async () => {
+    state.attempt = attemptOn("results", 80);
+    state.stageRow = { badges_status: "done" };
+    expect(await (await postComplete({ ...PRESENTATION, stage: "close" })).json()).toEqual({ nextStage: "results", totalScore: 80 });
+  });
+
+  it.each([
+    ["lead_gen", "discovery"],
+    ["prospecting", "presentation"],
+    ["discovery", "close"],
+  ])("an attempt on %s cannot submit %s: 403, nothing graded or written", async (currentStage, stage) => {
+    state.attempt = attemptOn(currentStage);
+    const res = await postComplete({ ...PRESENTATION, stage });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "This stage is not open on your attempt." });
+    expect(wrote()).toBe(false);
+    expect(state.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["lead_gen", "prospecting"],
+    ["prospecting", "prospecting"],
+    ["presentation", "presentation"],
+    ["objections", "presentation"],
+  ])("an attempt on %s can submit %s (a new attempt's lead_gen counts as Prospecting)", async (currentStage, stage) => {
+    state.attempt = attemptOn(currentStage);
+    const res = await postComplete(stage === "prospecting" ? prospectingBody() : { ...PRESENTATION, stage });
+    expect(res.status).toBe(200);
+    expect(upsertedRow()).toMatchObject({ stage });
+  });
+
+  it("with the tester flag on, both rules are skipped: a stage is saved again, and a stage ahead is accepted", async () => {
+    vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
+    try {
+      state.attempt = attemptOn("objections", 37);
+      state.stageRow = { badges_status: "done" };
+      expect((await postComplete(PRESENTATION)).status).toBe(200);
+      expect(upsertedRow()).toMatchObject({ stage: "presentation", score: 0 });
+
+      state.queries = [];
+      state.stageRow = null;
+      state.attempt = attemptOn("lead_gen");
+      expect((await postComplete({ ...PRESENTATION, stage: "close" })).status).toBe(200);
+      expect(upsertedRow()).toMatchObject({ stage: "close" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("the limiter is asked for the student's submissions, then for this attempt's stage being saved", async () => {
+    const limits = await vi.importActual<typeof import("@/lib/server/action-limits")>("@/lib/server/action-limits");
+    state.attempt = attemptOn("presentation");
+    await postComplete(PRESENTATION);
+    expect(state.takeAction.mock.calls).toEqual([
+      [limits.studentSubject("student-1"), "stage_submit"],
+      [limits.stageSubject("attempt-1", "presentation"), "stage_saving"],
+    ]);
+  });
+
+  it("a repeat of a scored stage never asks the saving guard", async () => {
+    state.attempt = attemptOn("objections", 37);
+    state.stageRow = { badges_status: "done" };
+    await postComplete(PRESENTATION);
+    expect(state.takeAction.mock.calls.map((call) => call[1])).toEqual(["stage_submit"]);
+  });
+
+  it("a second request while the first is being saved: 429 with the wait, nothing graded or written", async () => {
+    state.attempt = attemptOn("prospecting");
+    state.takeAction.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(await refused("stage_saving"));
+    const res = await postComplete(prospectingBody());
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("12");
+    expect(await res.json()).toEqual({ error: "Your work is already being saved. Please wait a moment.", retryAfterSeconds: 12 });
+    expect(state.create).not.toHaveBeenCalled();
+    expect(wrote()).toBe(false);
+  });
+
+  it("too many submissions: 429 before anything is graded or written, and the saving guard is not asked", async () => {
+    state.attempt = attemptOn("prospecting");
+    state.takeAction.mockResolvedValueOnce(await refused("stage_submit"));
+    const res = await postComplete(prospectingBody());
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ error: "You're going a bit fast. Please wait a moment and try again.", retryAfterSeconds: 12 });
+    expect(state.create).not.toHaveBeenCalled();
+    expect(wrote()).toBe(false);
+    expect(state.takeAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("someone else's attempt is still 404, whatever the limiter says", async () => {
+    state.attempt = null as unknown as Record<string, unknown>;
+    state.takeAction.mockResolvedValue(await refused("stage_submit"));
+    const res = await postComplete(PRESENTATION);
+    expect(res.status).toBe(404);
+  });
+});
+
+describe("select: what the browser is told when the save fails", () => {
+  const select = (): Promise<Response> =>
+    selectLead(new Request("http://localhost/api/student/crm-leads/lead-1/select", { method: "POST" }), { params: { leadId: "lead-1" } });
+
+  it("the database refuses the \"selected\" status: a generic sentence, with no file name or database text", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    state.attempt = { id: "attempt-1", stage_data: {}, lead_selection_attempts: 0 };
+    state.lead = { id: "lead-1", attempt_id: "attempt-1", status: "new", company_name: "Summit Dental Group", contact_name: "Dana Reyes" };
+    state.leadUpdateError = { code: "23514", message: 'new row violates check constraint "crm_leads_status_check"' };
+    const res = await select();
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({ error: "Could not select lead." });
+    for (const leaked of ["supabase/", ".sql", "check constraint", "migration"]) {
+      expect(text, leaked).not.toContain(leaked);
+    }
+    expect(errorSpy).toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it("asks the limiter for the student as \"lead_select\"; refused, the try is not counted", async () => {
+    state.attempt = { id: "attempt-1", stage_data: {}, lead_selection_attempts: 0 };
+    state.lead = { id: "lead-1", attempt_id: "attempt-1", status: "new", company_name: "Summit Dental Group", contact_name: "Dana Reyes" };
+    state.takeAction.mockResolvedValue({ ok: false, response: new Response(JSON.stringify({ error: "wait" }), { status: 429 }) });
+    const res = await select();
+    expect(res.status).toBe(429);
+    expect(state.takeAction.mock.calls).toEqual([["student:student-1", "lead_select"]]);
+    expect(state.attempt.lead_selection_attempts).toBe(0);
+    expect(state.queries.some((query) => query.op !== "select")).toBe(false);
   });
 });

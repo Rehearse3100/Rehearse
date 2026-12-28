@@ -9,7 +9,8 @@
  * Covered: who gets a place and who waits, in what order; a student who is away from the
  * tab; a second tab or device; places that free themselves (silent, or past the maximum);
  * the limit lowered and raised; the two lines; giving a place back; and keep_call_place
- * as the call routes' check and heartbeat.
+ * as the call routes' check and heartbeat, with the route's rate cap inside the same call;
+ * and the session starts a Join allows.
  * Time is moved by editing last_seen_at and expires_at. This connection skips foreign-key
  * checks, so no row is ever written to the students table: the attempts and places here
  * point at student ids that exist nowhere.
@@ -28,11 +29,14 @@ import {
   CALL_PLACE_WAITING_STALE_SECONDS,
 } from "@/lib/call-place";
 import { TEMPO_SIMULATION_ID } from "@/lib/constants";
+import { ACTION_LIMITS, CALL_SESSION_STARTS_PER_JOIN } from "@/lib/server/action-limits";
 import {
   CALL_PLACE_MAX_SECONDS,
   callLineName,
   claimCallPlace,
+  countCallSessionStart,
   keepCallPlace,
+  mayStartCallSession,
   releaseCallPlace,
   type CallPlaceClaim,
 } from "@/lib/server/call-places";
@@ -124,7 +128,7 @@ async function setLimit(line: string, limit: number): Promise<void> {
 
 beforeEach(async () => {
   vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "");
-  await db.exec("DELETE FROM public.call_places; DELETE FROM public.call_lines;");
+  await db.exec("DELETE FROM public.call_places; DELETE FROM public.call_lines; DELETE FROM public.action_counts;");
   await setLimit("live", 2);
   await setLimit("test", 1);
 });
@@ -138,6 +142,10 @@ function ask(
 }
 
 const release = (n: number, holder = tab(n)): Promise<void> => releaseCallPlace({ studentId: student(n), holder });
+
+/** The call routes' check for an owner: whether they hold a place (the rate cap is far away here). */
+const keeps = async (owner: { studentId: string; attemptId: string; stage: string }): Promise<boolean> =>
+  (await keepCallPlace(owner, "call_turn")).hasPlace;
 
 /** Student n's row on a line, or undefined when they have none. */
 async function row(n: number, line = "live"): Promise<PlaceRow | undefined> {
@@ -471,15 +479,15 @@ describe("the attempt and the line", () => {
     expect(await ask(4, { isJoin: true })).toEqual(waiting(1));
     expect(await counts("test")).toEqual({ inCall: 1, waiting: 1 });
     expect(await counts("live")).toEqual({ inCall: 1, waiting: 1 });
-    expect(await keepCallPlace(who(3))).toBe(true);
-    expect(await keepCallPlace(who(1))).toBe(false);
+    expect(await keeps(who(3))).toBe(true);
+    expect(await keeps(who(1))).toBe(false);
     await release(3);
     expect(await row(3, "test")).toBeUndefined();
     expect(await row(3, "live")).toBeDefined();
 
     vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "");
-    expect(await keepCallPlace(who(3))).toBe(false);
-    expect(await keepCallPlace(who(1))).toBe(true);
+    expect(await keeps(who(3))).toBe(false);
+    expect(await keeps(who(1))).toBe(true);
   });
 });
 
@@ -511,18 +519,18 @@ describe("releaseCallPlace", () => {
 describe("keepCallPlace: the check every call route makes", () => {
   it("true for the student's own place in a call; false while only in line, for another attempt or another stage", async () => {
     await fillLine();
-    expect(await keepCallPlace(who(1))).toBe(true);
-    expect(await keepCallPlace(who(3))).toBe(false);
-    expect(await keepCallPlace(who(5))).toBe(false);
-    expect(await keepCallPlace({ ...who(1), attemptId: attempt(2) })).toBe(false);
-    expect(await keepCallPlace({ ...who(1), stage: "objections" })).toBe(false);
+    expect(await keeps(who(1))).toBe(true);
+    expect(await keeps(who(3))).toBe(false);
+    expect(await keeps(who(5))).toBe(false);
+    expect(await keeps({ ...who(1), attemptId: attempt(2) })).toBe(false);
+    expect(await keeps({ ...who(1), stage: "objections" })).toBe(false);
   });
 
   it("it is a heartbeat: a true answer moves last_seen_at forward, in the same statement", async () => {
     await ask(1, { isJoin: true });
     await age(1, 40);
     const before = (await row(1))?.last_seen_at.getTime() ?? 0;
-    expect(await keepCallPlace(who(1))).toBe(true);
+    expect(await keeps(who(1))).toBe(true);
     const after = (await row(1))?.last_seen_at.getTime() ?? 0;
     expect(after - before).toBeGreaterThanOrEqual(39_000);
     expect(Math.abs(Date.now() - after)).toBeLessThan(10_000);
@@ -534,7 +542,7 @@ describe("keepCallPlace: the check every call route makes", () => {
     await ask(3, { isJoin: true });
     // The page's timer has been silent for almost the stale time; a turn comes in.
     await age(1, CALL_PLACE_STALE_SECONDS - 5);
-    expect(await keepCallPlace(who(1))).toBe(true);
+    expect(await keeps(who(1))).toBe(true);
     await age(1, CALL_PLACE_STALE_SECONDS - 5);
     expect(await ask(3)).toEqual(waiting(1));
     expect(await row(1)).toBeDefined();
@@ -550,25 +558,176 @@ describe("keepCallPlace: the check every call route makes", () => {
 
     await age(1, CALL_PLACE_STALE_SECONDS + 1);
     const stale = await row(1);
-    expect(await keepCallPlace(who(1))).toBe(false);
+    expect(await keeps(who(1))).toBe(false);
     expect(await row(1)).toEqual(stale);
 
     const inLine = await row(3);
-    expect(await keepCallPlace(who(3))).toBe(false);
+    expect(await keeps(who(3))).toBe(false);
     expect(await row(3)).toEqual(inLine);
 
     await db.exec("DELETE FROM public.call_places");
     await ask(1, { isJoin: true });
     await db.query("UPDATE public.call_places SET expires_at = clock_timestamp() - interval '1 second' WHERE student_id = $1", [student(1)]);
     const expired = await row(1);
-    expect(await keepCallPlace(who(1))).toBe(false);
+    expect(await keeps(who(1))).toBe(false);
     expect(await row(1)).toEqual(expired);
   });
 
   it("a database failure counts as no place: it is logged and never thrown", async () => {
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    expect(await keepCallPlace({ ...who(1), attemptId: "not-an-id" })).toBe(false);
+    expect(await keeps({ ...who(1), attemptId: "not-an-id" })).toBe(false);
     expect(errorLog).toHaveBeenCalledWith("[call-place] the place check failed:", expect.anything());
+    errorLog.mockRestore();
+  });
+});
+
+// ── The rate check inside the place check ───
+
+describe("keepCallPlace: the route's rate cap rides in the same database call", () => {
+  /** The counter rows of an action, as stored. */
+  async function counted(action: string): Promise<Array<{ subject: string; window_seconds: number; count: number }>> {
+    const result = await db.query<{ subject: string; window_seconds: number; count: number }>(
+      "SELECT subject, window_seconds, count FROM public.action_counts WHERE action = $1 ORDER BY window_seconds",
+      [action]
+    );
+    return result.rows;
+  }
+  const PASS_CAP = ACTION_LIMITS.call_hearing_pass[0].max;
+
+  it("a student with no place is refused as before, and nothing is counted", async () => {
+    expect(await keepCallPlace(who(1), "call_turn")).toEqual({ hasPlace: false });
+    await setLimit("live", 1);
+    await ask(1, { isJoin: true });
+    await ask(3, { isJoin: true });
+    expect(await keepCallPlace(who(3), "call_turn")).toEqual({ hasPlace: false });
+    expect(await counted("call_turn")).toEqual([]);
+  });
+
+  it("with a place: allowed and counted once per window, under the student", async () => {
+    await ask(1, { isJoin: true });
+    expect(await keepCallPlace(who(1), "call_turn")).toEqual({ hasPlace: true, refusal: null });
+    expect(await keepCallPlace(who(1), "call_turn")).toEqual({ hasPlace: true, refusal: null });
+    expect(await counted("call_turn")).toEqual([
+      { subject: `student:${student(1)}`, window_seconds: 60, count: 2 },
+      { subject: `student:${student(1)}`, window_seconds: 86_400, count: 2 },
+    ]);
+  });
+
+  it("at the cap the request is refused with the wait, the place is still refreshed, and the count stops at the cap", async () => {
+    await ask(1, { isJoin: true });
+    for (let i = 0; i < PASS_CAP; i += 1) {
+      expect((await keepCallPlace(who(1), "call_hearing_pass")), `request ${i + 1}`).toEqual({ hasPlace: true, refusal: null });
+    }
+    await age(1, 40);
+    const before = (await row(1))?.last_seen_at.getTime() ?? 0;
+    const refused = await keepCallPlace(who(1), "call_hearing_pass");
+    expect(refused.hasPlace).toBe(true);
+    const refusal = refused.hasPlace ? refused.refusal : null;
+    expect(refusal?.windowSeconds).toBe(60);
+    expect(refusal?.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+    expect(refusal?.retryAfterSeconds).toBeLessThanOrEqual(60);
+    // Still a heartbeat.
+    expect(((await row(1))?.last_seen_at.getTime() ?? 0) - before).toBeGreaterThanOrEqual(39_000);
+    // The refused request is not counted, and never reaches the day's count.
+    expect(await counted("call_hearing_pass")).toEqual([
+      { subject: `student:${student(1)}`, window_seconds: 60, count: PASS_CAP },
+      { subject: `student:${student(1)}`, window_seconds: 86_400, count: PASS_CAP },
+    ]);
+  });
+
+  it("each action has its own count, and so has each student", async () => {
+    await ask(1, { isJoin: true });
+    await ask(2, { isJoin: true });
+    for (let i = 0; i < PASS_CAP; i += 1) {
+      await keepCallPlace(who(1), "call_hearing_pass");
+    }
+    expect((await keepCallPlace(who(1), "call_hearing_pass"))).toMatchObject({ hasPlace: true, refusal: { windowSeconds: 60 } });
+    expect(await keepCallPlace(who(1), "call_turn")).toEqual({ hasPlace: true, refusal: null });
+    expect(await keepCallPlace(who(2), "call_hearing_pass")).toEqual({ hasPlace: true, refusal: null });
+  });
+
+  it("a server with the tester flag on counts apart", async () => {
+    vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
+    await ask(1, { isJoin: true });
+    await keepCallPlace(who(1), "call_turn");
+    expect((await counted("call_turn")).map((counter) => counter.subject)).toEqual([
+      `test:student:${student(1)}`,
+      `test:student:${student(1)}`,
+    ]);
+  });
+});
+
+// ── Session starts per Join ───
+
+describe("a Join allows only a few vendor session starts", () => {
+  const starts = async (n: number): Promise<number | undefined> =>
+    (await db.query<{ session_starts: number }>("SELECT session_starts FROM public.call_places WHERE student_id = $1", [student(n)]))
+      .rows[0]?.session_starts;
+
+  it("asking counts nothing; counting adds one; the number allowed is the cap", async () => {
+    expect(CALL_SESSION_STARTS_PER_JOIN).toBe(3);
+    await ask(1, { isJoin: true });
+    expect(await mayStartCallSession(who(1))).toBe(true);
+    expect(await mayStartCallSession(who(1))).toBe(true);
+    expect(await starts(1)).toBe(0);
+    for (let i = 1; i <= CALL_SESSION_STARTS_PER_JOIN; i += 1) {
+      expect(await mayStartCallSession(who(1)), `ask ${i}`).toBe(true);
+      expect(await countCallSessionStart(who(1)), `count ${i}`).toBe(true);
+      expect(await starts(1)).toBe(i);
+    }
+    // No start left: asking says no, and a count that lost the race is refused.
+    expect(await mayStartCallSession(who(1))).toBe(false);
+    expect(await countCallSessionStart(who(1))).toBe(false);
+    expect(await starts(1)).toBe(CALL_SESSION_STARTS_PER_JOIN);
+    // The place itself is still good for its turns.
+    expect(await keeps(who(1))).toBe(true);
+  });
+
+  it("counts sent together never pass the cap", async () => {
+    await ask(1, { isJoin: true });
+    const answers = await Promise.all(Array.from({ length: 8 }, () => countCallSessionStart(who(1))));
+    expect(answers.filter(Boolean)).toHaveLength(CALL_SESSION_STARTS_PER_JOIN);
+    expect(await starts(1)).toBe(CALL_SESSION_STARTS_PER_JOIN);
+  });
+
+  it("a new Join starts them again; a beat does not", async () => {
+    await ask(1, { isJoin: true });
+    for (let i = 0; i < CALL_SESSION_STARTS_PER_JOIN; i += 1) {
+      await countCallSessionStart(who(1));
+    }
+    expect(await ask(1)).toEqual(ACTIVE);
+    expect(await mayStartCallSession(who(1))).toBe(false);
+    expect(await ask(1, { isJoin: true })).toEqual(ACTIVE);
+    expect(await starts(1)).toBe(0);
+    expect(await mayStartCallSession(who(1))).toBe(true);
+  });
+
+  it("it is the place check too: no place, only in line, another stage, stale or expired all say no", async () => {
+    expect(await mayStartCallSession(who(1))).toBe(false);
+    await setLimit("live", 1);
+    await ask(1, { isJoin: true });
+    await ask(3, { isJoin: true });
+    expect(await mayStartCallSession(who(3))).toBe(false);
+    expect(await countCallSessionStart(who(3))).toBe(false);
+    expect(await mayStartCallSession({ ...who(1), stage: "objections" })).toBe(false);
+    await age(1, CALL_PLACE_STALE_SECONDS + 1);
+    expect(await mayStartCallSession(who(1))).toBe(false);
+    expect(await starts(1)).toBe(0);
+  });
+
+  it("asking and counting both refresh the place, as a heartbeat", async () => {
+    await ask(1, { isJoin: true });
+    await age(1, 40);
+    const before = (await row(1))?.last_seen_at.getTime() ?? 0;
+    expect(await mayStartCallSession(who(1))).toBe(true);
+    expect(((await row(1))?.last_seen_at.getTime() ?? 0) - before).toBeGreaterThanOrEqual(39_000);
+  });
+
+  it("a database failure counts as no: logged, never thrown", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(await mayStartCallSession({ ...who(1), attemptId: "not-an-id" })).toBe(false);
+    expect(await countCallSessionStart({ ...who(1), attemptId: "not-an-id" })).toBe(false);
+    expect(errorLog).toHaveBeenCalledWith("[call-place] the session check failed:", expect.anything());
     errorLog.mockRestore();
   });
 });

@@ -1,10 +1,12 @@
 /**
  * join-class/route.ts
  * POST /api/student/join-class — enroll logged-in student in an additional class.
+ * Tries are rate-limited per student (429; lib/server/action-limits.ts).
  */
 
 import { NextResponse } from "next/server";
 import { DEFAULT_CLASS_JOIN_CODE, JOIN_CODE_LENGTH } from "@/lib/constants";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import {
   enrollStudentInClass,
   enrollmentErrorMessage,
@@ -40,17 +42,20 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     const supabase = createServiceClient();
 
-    const { data: studentRow, error: studentError } = await supabase
-      .from("students")
-      .select("id")
-      .eq("id", session.studentId)
-      .single();
+    // The rate check (so class codes cannot be guessed in a loop) runs beside the lookup.
+    const [{ data: studentRow, error: studentError }, limit] = await Promise.all([
+      supabase.from("students").select("id").eq("id", session.studentId).single(),
+      takeAction(studentSubject(session.studentId), "class_join"),
+    ]);
 
     if (studentError || !studentRow) {
       return NextResponse.json(
         { error: "Session expired. Please sign out and sign in again." },
         { status: 401 }
       );
+    }
+    if (!limit.ok) {
+      return limit.response;
     }
 
     const { data: classRow, error: classError } = await supabase

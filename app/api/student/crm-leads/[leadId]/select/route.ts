@@ -6,12 +6,15 @@
  * attempts.lead_selection_attempts, and the first try's outcome is saved once in
  * attempts.stage_data.targetSelection with its mark from
  * lib/server/scoring/rubrics/tempo-prospecting.ts (later tries only update the count).
- * The responses carry no mark.
+ * The responses carry no mark. Tries are rate-limited per student (429;
+ * lib/server/action-limits.ts). A database error is logged here; the browser gets only a
+ * generic message.
  */
 
 import { NextResponse } from "next/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireStudentApi } from "@/lib/api-auth";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import { recordFirstOutcome } from "@/lib/server/scoring/marks";
 import { TEMPO_PROSPECTING_SCORING, type TargetSelectionOutcome } from "@/lib/server/scoring/rubrics/tempo-prospecting";
 import { createServiceClient } from "@/lib/supabase/server";
@@ -91,13 +94,20 @@ export async function POST(
 
     const supabase = createServiceClient();
 
-    const { data: lead, error: loadError } = await supabase
-      .from("crm_leads")
-      .select(
-        "id, attempt_id, status, company_name, contact_name, contact_title, why_fit, trigger_event"
-      )
-      .eq("id", leadId)
-      .maybeSingle();
+    // The rate check runs beside the lead lookup.
+    const [{ data: lead, error: loadError }, limit] = await Promise.all([
+      supabase
+        .from("crm_leads")
+        .select(
+          "id, attempt_id, status, company_name, contact_name, contact_title, why_fit, trigger_event"
+        )
+        .eq("id", leadId)
+        .maybeSingle(),
+      takeAction(studentSubject(auth.session.studentId), "lead_select"),
+    ]);
+    if (!limit.ok) {
+      return limit.response;
+    }
 
     if (loadError) {
       console.error("[crm-leads/select] load failed:", loadError);
@@ -165,16 +175,9 @@ export async function POST(
       .eq("id", leadId);
 
     if (selectError) {
+      // The detail (a status the table does not allow yet included) stays in the server log.
       console.error("[crm-leads/select] update failed:", selectError);
-      return NextResponse.json(
-        {
-          error:
-            selectError.message?.includes("check") || selectError.code === "23514"
-              ? "Could not select lead. Run supabase/crm-leads-selected-status-migration.sql if status 'selected' is not allowed yet."
-              : "Could not select lead.",
-        },
-        { status: 500 }
-      );
+      return NextResponse.json({ error: "Could not select lead." }, { status: 500 });
     }
 
     try {

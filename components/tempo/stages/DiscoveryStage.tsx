@@ -113,6 +113,8 @@ export function DiscoveryStage({
   const place = useCallPlace({ attemptId, stage: "discovery" });
   const { join: joinCallLine, leave: leaveCallLine } = place;
   const placeStatus = place.view.status;
+  /** The server's own sentence when it refused the Join (one too many in a short time). */
+  const placeRefusal = place.view.status === "failed" ? place.view.message : undefined;
 
   const discoveryMeta = TEMPO_HANDOFF_STAGE_META.discovery;
   const presentationMeta = TEMPO_HANDOFF_STAGE_META.presentation;
@@ -193,7 +195,7 @@ export function DiscoveryStage({
   }, [leaveCallLine]);
 
   // The waiting line answered. A place: the call starts, as it did at Join before. The
-  // first check failed: back to the lobby with the message.
+  // first check failed: back to the lobby with the message (the server's own, if it sent one).
   useEffect(() => {
     if (phase !== "lobby") {
       return;
@@ -202,9 +204,9 @@ export function DiscoveryStage({
       setPhase("connecting");
     } else if (placeStatus === "failed") {
       handleLeaveCallLine();
-      setConnectError(CALL_PLACE_FAILED_MESSAGE);
+      setConnectError(placeRefusal ?? CALL_PLACE_FAILED_MESSAGE);
     }
-  }, [phase, placeStatus, audioStream, handleLeaveCallLine]);
+  }, [phase, placeStatus, placeRefusal, audioStream, handleLeaveCallLine]);
 
   const handleCallActive = useCallback((): void => {
     // Only a call that is still connecting becomes active (not one already sent back to the lobby).

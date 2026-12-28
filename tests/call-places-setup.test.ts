@@ -141,9 +141,18 @@ describe("no limit in the SQL", () => {
     expect(statements).not.toMatch(/place_limit\s*=/);
   });
 
-  it("both files hold the same two functions, word for word", () => {
-    const functions = (file: string): string[] => read(file).match(/CREATE OR REPLACE FUNCTION public\.(?:claim|keep)_call_place[\s\S]*?\$\$;/g) ?? [];
-    expect(functions(MIGRATION_FILE)).toHaveLength(2);
-    expect(functions("supabase/FULL-SETUP.sql")).toEqual(functions(MIGRATION_FILE));
+  it("FULL-SETUP.sql holds keep_call_place word for word; its claim is the later file's (the same arguments and answer, one more column set at Join)", () => {
+    const fn = (file: string, name: string): string =>
+      read(file).match(new RegExp(`CREATE OR REPLACE FUNCTION public\\.${name}\\([\\s\\S]*?\\$\\$;`))?.[0] ?? "";
+    const LATER_FILE = "supabase/2026-12-27-action-limits.sql";
+    expect(fn(MIGRATION_FILE, "keep_call_place")).not.toBe("");
+    expect(fn("supabase/FULL-SETUP.sql", "keep_call_place")).toBe(fn(MIGRATION_FILE, "keep_call_place"));
+    expect(fn(LATER_FILE, "claim_call_place")).not.toBe("");
+    expect(fn("supabase/FULL-SETUP.sql", "claim_call_place")).toBe(fn(LATER_FILE, "claim_call_place"));
+    // The later claim differs from the first in exactly one way: a Join on a held place also resets the session starts.
+    const withoutReset = fn(LATER_FILE, "claim_call_place")
+      .replace("its maximum length and its session starts\n      -- begin again.", "its maximum length starts again.")
+      .replace("p_max_seconds),\n          session_starts = 0", "p_max_seconds)");
+    expect(withoutReset).toBe(fn(MIGRATION_FILE, "claim_call_place"));
   });
 });

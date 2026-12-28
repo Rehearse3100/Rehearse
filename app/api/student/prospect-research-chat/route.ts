@@ -2,13 +2,16 @@
  * prospect-research-chat/route.ts
  * Authenticated, company-scoped Prospecting research chat.
  * Builds prompts from server-only directory data so hidden_claim never reaches
- * the browser.
+ * the browser. Messages are rate-limited per student (429;
+ * lib/server/action-limits.ts), checked beside the attempt lookup. A missing server
+ * setting is logged here; the browser gets only a generic message.
  */
 
 import { NextResponse } from "next/server";
 import OpenAI from "openai";
 import { requireStudentApi } from "@/lib/api-auth";
 import { MAX_TOKENS } from "@/lib/constants";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import {
   buildServerScopedResearchPrompt,
   type ProspectDirectoryCompanyRow,
@@ -82,22 +85,30 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) {
+      console.error("[prospect-research-chat] OPENAI_API_KEY is not configured");
       return NextResponse.json(
-        { error: "OPENAI_API_KEY not configured." },
+        { error: "Could not generate a research response." },
         { status: 500 }
       );
     }
 
     const supabase = createServiceClient();
-    const { data: attempt, error: attemptError } = await supabase
-      .from("attempts")
-      .select("id, simulation_id, stage_data")
-      .eq("id", attemptId)
-      .eq("student_id", auth.session.studentId)
-      .maybeSingle();
+    // The rate check runs beside the attempt lookup, so a reply waits no longer for it.
+    const [{ data: attempt, error: attemptError }, limit] = await Promise.all([
+      supabase
+        .from("attempts")
+        .select("id, simulation_id, stage_data")
+        .eq("id", attemptId)
+        .eq("student_id", auth.session.studentId)
+        .maybeSingle(),
+      takeAction(studentSubject(auth.session.studentId), "research_message"),
+    ]);
 
     if (attemptError || !attempt) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+    if (!limit.ok) {
+      return limit.response;
     }
 
     const stageData = (attempt.stage_data ?? {}) as StageDataBag;

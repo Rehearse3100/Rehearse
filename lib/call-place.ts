@@ -86,8 +86,8 @@ export type CallPlaceView =
   | { status: "active" }
   /** The page had a place in a call and the server says it is gone. */
   | { status: "lost" }
-  /** The first claim failed: nothing is held. */
-  | { status: "failed" };
+  /** The first claim failed: nothing is held. `message`: the server's own sentence, when it refused with one. */
+  | { status: "failed"; message?: string };
 
 /**
  * The view after the server answered.
@@ -124,12 +124,17 @@ export function viewAfterNoAnswer(view: CallPlaceView): CallPlaceView {
 }
 
 /**
- * The view after the server refused the request outright (signed out, not the student's attempt).
+ * The view after the server refused the request outright (signed out, not the student's
+ * attempt, or too many joins).
  * @param view - The view before
- * @returns A call has lost its place; anything else has failed
+ * @param message - The server's own sentence for the student, when it sent one
+ * @returns A call has lost its place; anything else has failed, with that sentence
  */
-export function viewAfterRefusal(view: CallPlaceView): CallPlaceView {
-  return view.status === "active" || view.status === "lost" ? { status: "lost" } : { status: "failed" };
+export function viewAfterRefusal(view: CallPlaceView, message?: string): CallPlaceView {
+  if (view.status === "active" || view.status === "lost") {
+    return { status: "lost" };
+  }
+  return message ? { status: "failed", message } : { status: "failed" };
 }
 
 /**

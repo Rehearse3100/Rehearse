@@ -5,8 +5,9 @@
  * logged on the server. A good request still returns { sessionToken, avatarId }. A Tempo
  * session sends maxSessionLengthSeconds (1,140 s) and the voice detection options; a
  * legacy simulation's session sends neither. Without a place in the waiting line for
- * live calls the route answers 409 and asks Anam for nothing; the check, which also
- * refreshes the place, is made once, for the student, the attempt and the stage. Sign-in,
+ * live calls, or with no session start left on it (a Join allows only a few), the route
+ * answers 409 and asks Anam for nothing; the start is counted once Anam has given a token,
+ * and a token that is not counted is not handed out. Sign-in,
  * the database, the waiting line (lib/server/call-places.ts) and Anam's token endpoint
  * (fetch) are mocked; nothing leaves the machine.
  */
@@ -24,9 +25,15 @@ const state = vi.hoisted(() => ({
 
 vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
 
-/** The waiting line's check (true: the student holds a place for the attempt and stage). */
-const place = vi.hoisted(() => ({ keep: vi.fn() }));
-vi.mock("@/lib/server/call-places", () => ({ keepCallPlace: place.keep }));
+/**
+ * The waiting line's check for a route that starts a session: `mayStart` (true: the student
+ * holds a place with a session start left) is asked before Anam, `count` after it gave a token.
+ */
+const place = vi.hoisted(() => ({ mayStart: vi.fn(), count: vi.fn() }));
+vi.mock("@/lib/server/call-places", () => ({
+  mayStartCallSession: place.mayStart,
+  countCallSessionStart: place.count,
+}));
 
 vi.mock("@/lib/supabase/server", () => ({
   createServiceClient: () => ({
@@ -74,8 +81,10 @@ beforeEach(() => {
     anam_voice_ids: { discovery: "voice-1" },
   };
   state.simulationError = null;
-  place.keep.mockReset();
-  place.keep.mockResolvedValue(true);
+  place.mayStart.mockReset();
+  place.mayStart.mockResolvedValue(true);
+  place.count.mockReset();
+  place.count.mockResolvedValue(true);
   fetchMock.mockReset();
   fetchMock.mockResolvedValue(new Response(JSON.stringify({ sessionToken: "token-1" }), { status: 200 }));
   vi.stubGlobal("fetch", fetchMock);
@@ -150,8 +159,8 @@ describe("POST /api/student/anam-session", () => {
 });
 
 describe("POST /api/student/anam-session: the place in the waiting line", () => {
-  it("409 without a place, and Anam is never asked", async () => {
-    place.keep.mockResolvedValue(false);
+  it("409 without a place (or with no session start left on it), and Anam is never asked", async () => {
+    place.mayStart.mockResolvedValue(false);
     const res = await session();
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: "Your place in the call line has ended. Please join again." });
@@ -159,7 +168,7 @@ describe("POST /api/student/anam-session: the place in the waiting line", () => 
   });
 
   it.each(["discovery", "objections"])(
-    "the %s place is checked (and so refreshed) once, for the student and the attempt, before Anam is asked",
+    "the %s place is asked for a session start before Anam is asked, and the start is counted once Anam has given a token",
     async (stage) => {
       state.simulation = {
         id: TEMPO_SIMULATION_ID,
@@ -168,18 +177,42 @@ describe("POST /api/student/anam-session: the place in the waiting line", () => 
       };
       const res = await POST(request({ attemptId: " attempt-1 ", stage }));
       expect(res.status).toBe(200);
-      expect(place.keep.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage }]]);
-      expect(place.keep.mock.invocationCallOrder[0]).toBeLessThan(fetchMock.mock.invocationCallOrder[0] as number);
+      const owner = { studentId: "student-1", attemptId: "attempt-1", stage };
+      expect(place.mayStart.mock.calls).toEqual([[owner]]);
+      expect(place.count.mock.calls).toEqual([[owner]]);
+      const tokenCall = fetchMock.mock.invocationCallOrder[0] as number;
+      expect(place.mayStart.mock.invocationCallOrder[0]).toBeLessThan(tokenCall);
+      expect(place.count.mock.invocationCallOrder[0]).toBeGreaterThan(tokenCall);
     }
   );
 
   it("someone else's attempt is 404 as before: no place is asked for or refreshed", async () => {
     state.attempt = null;
-    place.keep.mockResolvedValue(false);
+    place.mayStart.mockResolvedValue(false);
     const res = await session();
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "Attempt not found." });
-    expect(place.keep).not.toHaveBeenCalled();
+    expect(place.mayStart).not.toHaveBeenCalled();
+    expect(place.count).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/student/anam-session: session starts per Join", () => {
+  it("the last start was taken by a request sent at the same moment: 409, and the token is not handed out", async () => {
+    place.count.mockResolvedValue(false);
+    const res = await session();
+    expect(res.status).toBe(409);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({ error: "Your place in the call line has ended. Please join again." });
+    expect(text).not.toContain("token-1");
+  });
+
+  it("Anam refusing, or giving no token: nothing is counted", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("no", { status: 401 }));
+    expect((await session()).status).toBe(502);
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }));
+    expect((await session()).status).toBe(502);
+    expect(place.count).not.toHaveBeenCalled();
   });
 });

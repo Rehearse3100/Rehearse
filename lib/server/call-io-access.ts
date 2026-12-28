@@ -11,7 +11,10 @@
  *    otherwise; lib/server/call-places.ts). The one statement that checks the place also
  *    refreshes it, so every request here is a heartbeat for the call. It runs alongside
  *    the attempt's query, so it adds no wait. Ending a face session (DELETE) skips it
- *    (withoutPlace): that must work after the place is gone, too.
+ *    (withoutPlace): that must work after the place is gone, too;
+ * 6. the route's rate cap (429 otherwise; lib/server/action-limits.ts), checked inside the
+ *    same database call as the place, so it adds no round trip. Each route names its
+ *    action.
  * The same checks as POST /api/student/anam-session, plus the flag. A database error is
  * logged here and answered as "not found"; nothing of it reaches the browser.
  *
@@ -27,6 +30,7 @@ import { requireStudentApi } from "@/lib/api-auth";
 import type { CallIOStage } from "@/lib/call-io";
 import { CALL_PLACE_ENDED_MESSAGE } from "@/lib/call-place";
 import { TEMPO_SIMULATION_ID } from "@/lib/constants";
+import { limitedResponse, type ActionName } from "@/lib/server/action-limits";
 import { keepCallPlace } from "@/lib/server/call-places";
 import { createServiceClient } from "@/lib/supabase/server";
 import { isAnamSessionStage, normalizeAnamIdMap } from "@/lib/tempo-anam-config";
@@ -42,6 +46,8 @@ if (typeof window !== "undefined") {
 export type CallIOAccess =
   | {
       ok: true;
+      /** The signed-in student. */
+      studentId: string;
       attemptId: string;
       stage: CallIOStage;
       body: Record<string, unknown>;
@@ -61,22 +67,21 @@ function idForStage(ids: unknown, stage: CallIOStage): string {
   return normalizeAnamIdMap(ids)?.[stage] ?? "";
 }
 
-/** How a route's checks differ from the default (every check, the place included). */
-export type CallIOAccessOptions = {
-  /** Skip the place check, for a request that ends something and must work without a place. */
-  withoutPlace?: boolean;
-};
+/**
+ * What a route's place check is: the route's action (its place and its rate cap are
+ * checked together), or none at all for a request that ends something and must work
+ * without a place.
+ */
+export type CallIOAccessOptions = { action: ActionName } | { withoutPlace: true };
 
 /**
  * Runs the checks for one request.
  * @param request - The route's request (its JSON body is read here, once)
- * @param options - withoutPlace: skip the place check (every other check still runs)
+ * @param options - The route's action; or withoutPlace, to skip the place and rate checks
+ *   (every other check still runs)
  * @returns The attempt id, the stage, the body and the stage's ids, or the response that refuses the request
  */
-export async function checkCallIOAccess(
-  request: Request,
-  options: CallIOAccessOptions = {}
-): Promise<CallIOAccess> {
+export async function checkCallIOAccess(request: Request, options: CallIOAccessOptions): Promise<CallIOAccess> {
   const auth = await requireStudentApi();
   if (!auth.ok) {
     return { ok: false, response: auth.response };
@@ -104,17 +109,17 @@ export async function checkCallIOAccess(
   }
 
   const supabase = createServiceClient();
-  // The place check (which also refreshes the place) runs alongside the attempt's query.
-  const [{ data: attempt, error: attemptError }, hasPlace] = await Promise.all([
+  // The place check (which also refreshes the place, and holds the route's rate check)
+  // runs alongside the attempt's query.
+  const action = "action" in options ? options.action : null;
+  const [{ data: attempt, error: attemptError }, place] = await Promise.all([
     supabase
       .from("attempts")
       .select("id, simulation_id, simulations(call_voice_ids, call_avatar_ids)")
       .eq("id", attemptId)
       .eq("student_id", auth.session.studentId)
       .maybeSingle(),
-    options.withoutPlace
-      ? Promise.resolve(true)
-      : keepCallPlace({ studentId: auth.session.studentId, attemptId, stage }),
+    action ? keepCallPlace({ studentId: auth.session.studentId, attemptId, stage }, action) : Promise.resolve(null),
   ]);
   if (attemptError) {
     console.error("[call-io] attempt lookup failed:", attemptError);
@@ -122,8 +127,13 @@ export async function checkCallIOAccess(
   if (attemptError || !attempt || attempt.simulation_id !== TEMPO_SIMULATION_ID) {
     return refuse("Attempt not found.", 404);
   }
-  if (!hasPlace) {
-    return refuse(CALL_PLACE_ENDED_MESSAGE, 409);
+  if (action && place) {
+    if (!place.hasPlace) {
+      return refuse(CALL_PLACE_ENDED_MESSAGE, 409);
+    }
+    if (place.refusal) {
+      return { ok: false, response: limitedResponse(action, place.refusal) };
+    }
   }
 
   // The attempt's own simulation (the join comes back as one row, or as a one-row list).
@@ -135,6 +145,7 @@ export async function checkCallIOAccess(
 
   return {
     ok: true,
+    studentId: auth.session.studentId,
     attemptId,
     stage,
     body,

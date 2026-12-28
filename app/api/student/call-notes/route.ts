@@ -7,12 +7,14 @@
  * are (no model call). Otherwise one gpt-6-luna call sees ONLY the saved transcript
  * (lib/tempo-call-notes.ts); a valid reply is saved where call_notes is still null
  * and returned. No transcript, a failed call or an invalid reply → an error, and
- * nothing is saved.
+ * nothing is saved. Rate-limited per student (429; lib/server/action-limits.ts), for the
+ * time before notes are stored.
  */
 
 import { NextResponse } from "next/server";
 import OpenAI from "openai";
 import { requireStudentApi } from "@/lib/api-auth";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import { createServiceClient } from "@/lib/supabase/server";
 import { isTempoAttempt, readJoinedSimulationTitle } from "@/lib/tempo-attempt";
 import {
@@ -54,17 +56,24 @@ export async function POST(request: Request): Promise<NextResponse> {
   try {
     const supabase = createServiceClient();
 
-    const { data: attempt } = await supabase
-      .from("attempts")
-      .select("id, class_id, simulation_id, simulations(title)")
-      .eq("id", body.attemptId)
-      .eq("student_id", auth.session.studentId)
-      .maybeSingle();
+    // The rate check runs beside the attempt lookup.
+    const [{ data: attempt }, limit] = await Promise.all([
+      supabase
+        .from("attempts")
+        .select("id, class_id, simulation_id, simulations(title)")
+        .eq("id", body.attemptId)
+        .eq("student_id", auth.session.studentId)
+        .maybeSingle(),
+      takeAction(studentSubject(auth.session.studentId), "call_notes"),
+    ]);
     if (
       !attempt ||
       !isTempoAttempt(attempt.class_id, attempt.simulation_id, readJoinedSimulationTitle(attempt.simulations))
     ) {
       return NextResponse.json({ error: "Not found." }, { status: 404 });
+    }
+    if (!limit.ok) {
+      return limit.response;
     }
 
     const { data: row } = await supabase

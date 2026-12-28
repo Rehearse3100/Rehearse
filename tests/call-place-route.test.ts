@@ -6,8 +6,10 @@
  * own is 404, and the answer is only the student's own status (with their number in line
  * while waiting). Nothing else about the line is ever in an answer: not the limit, not a
  * count of calls, not a database error. The route is not behind the tester flag. DELETE
- * gives the place back for the tab's key. Sign-in and the waiting line
- * (lib/server/call-places.ts) are mocked; nothing leaves the machine.
+ * gives the place back for the tab's key. Joins are capped per hour and day and the
+ * page's own checks per minute (429 past either; lib/server/action-limits.ts), so nobody
+ * can re-join for ever or hammer the line. Sign-in, the waiting line
+ * (lib/server/call-places.ts) and the limiter are mocked; nothing leaves the machine.
  */
 
 import { NextResponse } from "next/server";
@@ -21,11 +23,18 @@ const state = vi.hoisted(() => ({
   auth: vi.fn(),
   claim: vi.fn(),
   release: vi.fn(),
+  /** The rate limiter (lib/server/action-limits.ts). */
+  takeAction: vi.fn(),
 }));
 
 vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
 
 vi.mock("@/lib/server/call-places", () => ({ claimCallPlace: state.claim, releaseCallPlace: state.release }));
+
+vi.mock("@/lib/server/action-limits", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/action-limits")>()),
+  takeAction: state.takeAction,
+}));
 
 function request(method: "POST" | "DELETE", body: unknown): Request {
   return new Request("http://x/api/student/call-place", {
@@ -53,7 +62,9 @@ beforeEach(() => {
   state.claim.mockResolvedValue({ status: "active" });
   state.release.mockReset();
   state.release.mockResolvedValue(undefined);
-  // The tester flag is off, as in production: every student uses this route.
+  state.takeAction.mockReset();
+  state.takeAction.mockResolvedValue({ ok: true });
+  // The tester flag is off here; the route is the same with it on (every student uses it).
   vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "");
   errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
   errorLog.mockClear();
@@ -169,5 +180,45 @@ describe("DELETE /api/student/call-place", () => {
     const text = await res.text();
     expect(JSON.parse(text)).toEqual({ error: "Could not leave the call line." });
     expect(text).not.toContain("secret");
+  });
+});
+
+describe("POST /api/student/call-place: joins and checks are capped", () => {
+  const refused = (error: string): { ok: false; response: Response } => ({
+    ok: false,
+    response: new Response(JSON.stringify({ error, retryAfterSeconds: 240 }), { status: 429, headers: { "Retry-After": "240" } }),
+  });
+
+  it("a Join is counted as a join, a later check as a check, each for the signed-in student and before the claim", async () => {
+    await claim({ isJoin: true });
+    await claim({ isJoin: false });
+    expect(state.takeAction.mock.calls).toEqual([
+      ["student:student-1", "call_join"],
+      ["student:student-1", "call_line_check"],
+    ]);
+    expect(state.takeAction.mock.invocationCallOrder[0]).toBeLessThan(state.claim.mock.invocationCallOrder[0] as number);
+  });
+
+  it("one Join too many: 429 with the limiter's sentence and wait, and no place is claimed", async () => {
+    state.takeAction.mockResolvedValue(refused("You've done this a lot in the last hour. Please try again in a little while."));
+    const res = await claim({ isJoin: true });
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("240");
+    expect(await res.json()).toEqual({ error: "You've done this a lot in the last hour. Please try again in a little while.", retryAfterSeconds: 240 });
+    expect(state.claim).not.toHaveBeenCalled();
+  });
+
+  it("checks sent too fast: 429, and the line's one-at-a-time claim is not run", async () => {
+    state.takeAction.mockResolvedValue(refused("You're going a bit fast. Please wait a moment and try again."));
+    expect((await claim({ isJoin: false })).status).toBe(429);
+    expect(state.claim).not.toHaveBeenCalled();
+  });
+
+  it("signed out or a bad body: the limiter is never asked; giving a place back is never capped", async () => {
+    state.auth.mockResolvedValueOnce(signedOut());
+    expect((await claim()).status).toBe(401);
+    expect((await claim({ holder: "short" })).status).toBe(400);
+    expect((await giveBack()).status).toBe(200);
+    expect(state.takeAction).not.toHaveBeenCalled();
   });
 });

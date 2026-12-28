@@ -1,6 +1,8 @@
 /**
  * tempo-test-bypass.ts
- * Server-only Tempo Prospecting gate bypass for local testing.
+ * Server-only Tempo Prospecting gate bypass for testing. It is not local only: the flag is
+ * also on in the live deployment, where everything it opens is open to every signed-in
+ * student (docs/tempo-test-bypass.md).
  * Enabled solely by TEMPO_TEST_BYPASS_GATES=true — never NEXT_PUBLIC_, never client process.env.
  * With the flag off, the CRM leads tester mode seeded (isTesterSeededLead) are
  * deleted and the wizard's references to them dropped, so they never pass for the

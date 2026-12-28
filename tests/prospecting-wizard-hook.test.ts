@@ -197,3 +197,34 @@ describe("helpers", () => {
     expect(firstIncompleteProspectingStep({ ...agentDone, selectedLeadId: "lead-9", shortlistedCompanyIds: ["dir-1"] })?.label).toBe("Data Room");
   });
 });
+
+describe("too many requests (429): the limiter's own sentence is shown", () => {
+  const SENTENCE = "You're going a bit fast. Please wait a moment and try again.";
+  const limited = (): Response => new Response(JSON.stringify({ error: SENTENCE, retryAfterSeconds: 30 }), { status: 429 });
+
+  afterEach(() => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
+  });
+
+  it("the ICP review: the sentence takes the place of the usual error line, and the student stays on the form", async () => {
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === "/api/student/icp-check" && init?.method === "POST" ? limited() : new Response(JSON.stringify({}), { status: 200 })
+    );
+    await renderOnce({ ...READY_TO_PICK, currentStepId: "icp" }).advanceFromIcp();
+    const wizard = rerender();
+    expect(wizard.icpReviewError).toBe(SENTENCE);
+    expect(wizard.icpNote).toBeNull();
+    expect(wizard.isReviewingIcp).toBe(false);
+    expect(wizardState().currentStepId).toBe("icp");
+  });
+
+  it("the ICP review failing any other way keeps its usual line", async () => {
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === "/api/student/icp-check" && init?.method === "POST"
+        ? new Response(JSON.stringify({ error: "Could not review your ICP." }), { status: 500 })
+        : new Response(JSON.stringify({}), { status: 200 })
+    );
+    await renderOnce({ ...READY_TO_PICK, currentStepId: "icp" }).advanceFromIcp();
+    expect(rerender().icpReviewError).toBe("Could not review your ICP right now. Try again.");
+  });
+});

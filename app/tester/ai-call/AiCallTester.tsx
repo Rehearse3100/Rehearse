@@ -61,8 +61,8 @@
  * lib/call-config.ts and lib/call-clock.ts (client-safe). The avatar part is a small copy
  * of what the real call does (hooks/useSimulationVoiceSession.ts and components/Avatar.tsx),
  * not an import of it:
- * - POST /tester/ai-call/api/session { stage } (api/session/route.ts here: no sign-in, no
- *   attempt id) for a session token;
+ * - POST /tester/ai-call/api/session { stage } (api/session/route.ts here: a student
+ *   sign-in, no attempt id) for a session token;
  * - the mic: getUserMedia audio with echoCancellation, noiseSuppression and
  *   autoGainControl, so the avatar's own voice from the speakers isn't heard as the student;
  * - createClient(token), then streamToVideoElement(videoId, micStream) to start;

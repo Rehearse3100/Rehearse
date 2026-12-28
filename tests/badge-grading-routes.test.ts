@@ -32,6 +32,10 @@ const state = vi.hoisted(() => ({
   queries: [] as Query[],
   respond: (() => ({ data: null, error: null })) as Responder,
   serviceClientCalls: 0,
+  /** The stage's saved row as complete-stage's once-only lookup sees it (null: not submitted yet). */
+  stageRow: null as Record<string, unknown> | null,
+  /** The rate limiter (lib/server/action-limits.ts): lets everything through unless a test says otherwise. */
+  takeAction: vi.fn(),
 }));
 
 /**
@@ -67,6 +71,10 @@ function createFakeClient(): unknown {
           return builder;
         },
         maybeSingle() {
+          // complete-stage asking whether the stage is already submitted.
+          if (query.table === "stage_scores" && query.op === "select" && query.columns === "badges_status") {
+            return Promise.resolve({ data: state.stageRow, error: null });
+          }
           return Promise.resolve(state.respond(query));
         },
         single() {
@@ -83,6 +91,11 @@ function createFakeClient(): unknown {
 
 vi.mock("@/lib/api-auth", () => ({
   requireStudentApi: vi.fn(async () => ({ ok: true, session: { studentId: "student-1" } })),
+}));
+
+vi.mock("@/lib/server/action-limits", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/action-limits")>()),
+  takeAction: state.takeAction,
 }));
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -153,6 +166,9 @@ function findQuery(table: string, op: Query["op"], match?: (query: Query) => boo
 beforeEach(() => {
   state.queries = [];
   state.serviceClientCalls = 0;
+  state.stageRow = null;
+  state.takeAction.mockReset();
+  state.takeAction.mockResolvedValue({ ok: true });
   delete process.env.OPENAI_API_KEY;
   vi.mocked(detectTempoBadges).mockReset();
   vi.mocked(detectTempoBadges).mockResolvedValue(["pres_roi_quantified"]);

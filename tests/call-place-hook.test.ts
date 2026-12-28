@@ -398,6 +398,34 @@ describe("useCallPlace: when the line cannot be reached", () => {
     expect(render().view).toEqual({ status: "failed" });
   });
 
+  it("one Join too many (429): failed, with the server's own sentence for the lobby", async () => {
+    await join(json(429, { error: "You've done this a lot in the last hour. Please try again in a little while.", retryAfterSeconds: 600 }));
+    expect(render().view).toEqual({ status: "failed", message: "You've done this a lot in the last hour. Please try again in a little while." });
+    expect(goodbyes()).toHaveLength(1);
+    await advance(60_000);
+    expect(claims()).toHaveLength(1);
+  });
+
+  it("a 429 with no readable sentence at Join: failed, with no message (the lobby shows its own)", async () => {
+    await join(json(429, {}));
+    expect(render().view).toEqual({ status: "failed" });
+  });
+
+  it("a 429 on a later check never costs a turn in line or a call: it counts as no answer", async () => {
+    const tooFast = json(429, { error: "You're going a bit fast. Please wait a moment and try again.", retryAfterSeconds: 20 });
+    await join(waiting(2), tooFast, waiting(2), ACTIVE, tooFast, ACTIVE);
+    await advance(POLL_MS);
+    expect(render().view).toEqual({ status: "waiting", position: 2, isUnreachable: true });
+    await advance(POLL_MS * 2);
+    expect(render().view).toEqual({ status: "active" });
+    await advance(BEAT_MS);
+    // Refused during the call: the call carries on and the next beat is sent as usual.
+    expect(render().view).toEqual({ status: "active" });
+    await advance(BEAT_MS);
+    expect(render().view).toEqual({ status: "active" });
+    expect(goodbyes()).toEqual([]);
+  });
+
   it("the first check never answers: dropped after 10 s, then failed", async () => {
     answers = [HANGS];
     render().join();
@@ -491,6 +519,8 @@ describe("lib/call-place.ts: the answer and the view", () => {
     expect(viewAfterNoAnswer(inCall)).toEqual({ status: "active" });
     expect(viewAfterRefusal(inCall)).toEqual({ status: "lost" });
     expect(viewAfterRefusal({ status: "joining" })).toEqual({ status: "failed" });
+    expect(viewAfterRefusal({ status: "joining" }, "Please wait.")).toEqual({ status: "failed", message: "Please wait." });
+    expect(viewAfterRefusal(inCall, "Please wait.")).toEqual({ status: "lost" });
     expect(viewAfterRefusal({ status: "waiting", position: 2, isUnreachable: false })).toEqual({ status: "failed" });
     expect(viewAfterNoAnswer({ status: "elsewhere" })).toEqual({ status: "elsewhere" });
   });

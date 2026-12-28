@@ -13,13 +13,16 @@
  * (TEMPO_PROSPECTING_SCORING.icpRetries): the response status is then "retry", the student
  * edits the ICP and sends it again, and Continue (PATCH) is refused until a result is final.
  * GET returns the note; PATCH marks it seen. Every response carries only the note and its
- * status (lib/icp-note.ts), never the mark, total, rows, flags or count.
+ * status (lib/icp-note.ts), never the mark, total, rows, flags or count. POST is
+ * rate-limited per student (429; lib/server/action-limits.ts), so a result still
+ * "pending", or requests sent together, cannot grade without end.
  */
 
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import type { IcpNoteView } from "@/lib/icp-note";
 import { revalidateStudentAttemptSurfaces } from "@/lib/revalidate-student-progress";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import {
   countIcpNotAnAttempts,
   createScoringClient,
@@ -184,9 +187,16 @@ export async function POST(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: "Missing attemptId or a complete ICP." }, { status: 400 });
     }
 
-    const attempt = await loadOwnedAttempt(attemptId, auth.session.studentId);
+    // The rate check runs beside the attempt lookup.
+    const [attempt, limit] = await Promise.all([
+      loadOwnedAttempt(attemptId, auth.session.studentId),
+      takeAction(studentSubject(auth.session.studentId), "icp_review"),
+    ]);
     if (!attempt) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+    if (!limit.ok) {
+      return limit.response;
     }
 
     // Grade once: a graded record is returned without calling a model again. A record in

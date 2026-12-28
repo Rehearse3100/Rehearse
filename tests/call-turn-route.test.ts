@@ -2,11 +2,13 @@
  * call-turn-route.test.ts
  * POST /api/student/call-turn (app/api/student/call-turn/route.ts): signed-in students
  * only, on their own Tempo attempt, and only for the stage the attempt is on (not one
- * already completed; the local test bypass skips that check); the body is the call brain's
+ * already completed; the test bypass skips that check); the body is the call brain's
  * turn plus attemptId; the response is { reply, endCall?: true, label? }; no error carries
  * OpenAI's or Supabase's text. Without a place in the waiting line for live calls a turn is
  * 409 and the brain never runs; the check, which also refreshes the place (every turn is a
  * heartbeat), is made once per turn and alongside the attempt lookup, so it adds no wait.
+ * The turn's rate cap is checked inside that same call (the action "call_turn"); past it a
+ * turn is 429 with the wait, and the brain never runs.
  * Sign-in, the database, the waiting line (lib/server/call-places.ts) and OpenAI are mocked
  * (as in tests/chat-route.test.ts); nothing leaves the machine.
  */
@@ -113,7 +115,7 @@ beforeEach(() => {
   state.stageScoreError = null;
   state.attemptGate = null;
   state.keepPlace.mockReset();
-  state.keepPlace.mockResolvedValue(true);
+  state.keepPlace.mockResolvedValue({ hasPlace: true, refusal: null });
   state.isLookupThrowing = false;
   state.label = "normal";
   state.reply = "Sure, go ahead.";
@@ -126,7 +128,7 @@ beforeEach(() => {
     return { choices: [{ message: { content: answer } }] };
   });
   vi.stubEnv("OPENAI_API_KEY", "test-key");
-  // The local test bypass is off, as in production.
+  // The test bypass is off.
   vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "");
 });
 
@@ -259,7 +261,7 @@ describe("POST /api/student/call-turn", () => {
     expect(state.create).not.toHaveBeenCalled();
   });
 
-  it("the local test bypass on (?teststage= jumps): any stage's call runs, with no stage check", async () => {
+  it("the test bypass on (?teststage= jumps): any stage's call runs, with no stage check", async () => {
     vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
     state.attempt = { ...state.attempt, current_stage: "presentation" };
     const res = await callTurn({ persona: "tempo_objections" });
@@ -303,7 +305,7 @@ describe("POST /api/student/call-turn", () => {
 
 describe("POST /api/student/call-turn: the place in the waiting line", () => {
   it("409 without a place: the brain never runs and no stage check is made", async () => {
-    state.keepPlace.mockResolvedValue(false);
+    state.keepPlace.mockResolvedValue({ hasPlace: false });
     const res = await callTurn();
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: "Your place in the call line has ended. Please join again." });
@@ -318,7 +320,7 @@ describe("POST /api/student/call-turn: the place in the waiting line", () => {
     state.attempt = { id: "attempt-1", simulation_id: TEMPO_SIMULATION_ID, status: "in_progress", current_stage: stage };
     const res = await callTurn({ attemptId: " attempt-1 ", persona });
     expect(res.status).toBe(200);
-    expect(state.keepPlace.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage }]]);
+    expect(state.keepPlace.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage }, "call_turn"]]);
   });
 
   it("the check runs alongside the attempt lookup, not after it: a turn waits for no second round trip", async () => {
@@ -343,15 +345,15 @@ describe("POST /api/student/call-turn: the place in the waiting line", () => {
 
   it("someone else's attempt is still 404, whatever the place check says", async () => {
     state.attempt = null;
-    state.keepPlace.mockResolvedValue(false);
+    state.keepPlace.mockResolvedValue({ hasPlace: false });
     const res = await callTurn();
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "Attempt not found." });
   });
 
-  it("the local test bypass skips the stage check, not the place check", async () => {
+  it("the test bypass skips the stage check, not the place check", async () => {
     vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
-    state.keepPlace.mockResolvedValue(false);
+    state.keepPlace.mockResolvedValue({ hasPlace: false });
     const res = await callTurn({ persona: "tempo_objections" });
     expect(res.status).toBe(409);
     expect(state.create).not.toHaveBeenCalled();
@@ -362,5 +364,42 @@ describe("POST /api/student/call-turn: the place in the waiting line", () => {
     expect((await callTurn()).status).toBe(401);
     expect((await POST(request({ persona: "tempo_discovery", newMessage: "Hi" }))).status).toBe(400);
     expect(state.keepPlace).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/student/call-turn: the rate cap", () => {
+  it("past the cap: 429 with the sentence and the wait, and the brain never runs", async () => {
+    state.keepPlace.mockResolvedValue({ hasPlace: true, refusal: { retryAfterSeconds: 23, windowSeconds: 60 } });
+    const res = await callTurn();
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("23");
+    expect(await res.json()).toEqual({ error: "You're going a bit fast. Please wait a moment and try again.", retryAfterSeconds: 23 });
+    expect(state.create).not.toHaveBeenCalled();
+  });
+
+  it("the day's cap has its own sentence, and no cap or count is in the answer", async () => {
+    state.keepPlace.mockResolvedValue({ hasPlace: true, refusal: { retryAfterSeconds: 4000, windowSeconds: 86_400 } });
+    const res = await callTurn();
+    expect(res.status).toBe(429);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({
+      error: "You've reached today's limit for this. Please try again tomorrow, or ask your instructor.",
+      retryAfterSeconds: 4000,
+    });
+    for (const leaked of ["1500", "1,500", "call_turn", "86400"]) {
+      expect(text, leaked).not.toContain(leaked);
+    }
+  });
+
+  it("the place and the rate are one check: one call for both, started beside the attempt lookup", async () => {
+    await callTurn();
+    // One call to the waiting line's helper, which makes one database call for place and rate.
+    expect(state.keepPlace).toHaveBeenCalledTimes(1);
+    expect(state.keepPlace.mock.calls[0]?.[1]).toBe("call_turn");
+  });
+
+  it("no place comes before the rate cap: 409, not 429", async () => {
+    state.keepPlace.mockResolvedValue({ hasPlace: false });
+    expect((await callTurn()).status).toBe(409);
   });
 });

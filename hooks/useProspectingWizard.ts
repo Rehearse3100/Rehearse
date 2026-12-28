@@ -419,6 +419,12 @@ export function useProspectingWizard({
           fields: Object.fromEntries(ICP_FORM_FIELD_KEYS.map((key) => [key, state[key]])),
         }),
       });
+      if (res.status === 429) {
+        // Too many reviews in a short time: the server's own sentence says to wait.
+        const limited = (await res.json().catch(() => ({}))) as { error?: unknown };
+        setIcpReviewError(typeof limited.error === "string" && limited.error ? limited.error : ICP_REVIEW_ERROR);
+        return;
+      }
       const view = res.ok ? readIcpNoteView(await res.json()) : null;
       if (!view) {
         throw new Error("ICP review failed");
@@ -483,6 +489,8 @@ export function useProspectingWizard({
       chatMessages: nextMessages,
     }));
     setIsAILoading(true);
+    /** The server's sentence when it refuses a message for coming too fast (429). */
+    let limitedMessage = "";
 
     try {
       const res = await fetch("/api/student/prospect-research-chat", {
@@ -497,6 +505,11 @@ export function useProspectingWizard({
       });
 
       if (!res.ok) {
+        if (res.status === 429) {
+          // Too many messages in a short time: the server's own sentence says to wait.
+          const limited = (await res.json().catch(() => ({}))) as { error?: unknown };
+          limitedMessage = typeof limited.error === "string" ? limited.error : "";
+        }
         throw new Error("AI request failed");
       }
 
@@ -521,7 +534,7 @@ export function useProspectingWizard({
           ...nextMessages,
           {
             role: "assistant",
-            content: "Sorry, I couldn't respond right now. Try again in a moment.",
+            content: limitedMessage || "Sorry, I couldn't respond right now. Try again in a moment.",
           },
         ];
         return {

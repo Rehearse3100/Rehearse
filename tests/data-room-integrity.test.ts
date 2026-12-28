@@ -64,8 +64,9 @@ async function assertSummaryColumns(db: PGlite): Promise<void> {
   const row = result.rows[0] as Record<string, boolean | number>;
   // 15 core tables plus data_room_chat_usage (Data Room chat message limits),
   // since 2026-11-08 student_login_failures (student login limits) and, since
-  // 2026-12-27, call_lines and call_places (the waiting line for live calls).
-  expect(Number(row.expected_tables_present)).toBe(19);
+  // 2026-12-27, call_lines and call_places (the waiting line for live calls) and
+  // action_counts (rate limits).
+  expect(Number(row.expected_tables_present)).toBe(20);
   for (const column of SUMMARY_COLUMNS) {
     if (column === "expected_tables_present") continue;
     expect(row[column], column).toBe(true);

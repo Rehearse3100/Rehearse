@@ -11,7 +11,8 @@
  * none for the stage is refused. A vendor's failure is logged on the server and answered
  * with a generic message. Without a place in the waiting line for live calls both are 409
  * and no vendor is asked; the check, which also refreshes the place (every request is a
- * heartbeat), is made once and alongside the attempt lookup. Sign-in, the database, the
+ * heartbeat), is made once and alongside the attempt lookup, and each route's rate cap is
+ * checked inside that same call (429 past it). Sign-in, the database, the
  * waiting line (lib/server/call-places.ts) and both vendors (fetch) are mocked; nothing
  * leaves the machine.
  */
@@ -128,7 +129,7 @@ beforeEach(() => {
   state.queries = [];
   state.attemptGate = null;
   state.keepPlace.mockReset();
-  state.keepPlace.mockResolvedValue(true);
+  state.keepPlace.mockResolvedValue({ hasPlace: true, refusal: null });
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
@@ -147,7 +148,10 @@ afterEach(() => {
 
 // ── The shared checks ───
 
-describe.each(ROUTES)("POST /api/student/%s: the shared checks", (_name, call) => {
+describe.each(ROUTES)("POST /api/student/%s: the shared checks", (name, call) => {
+  /** The route's action: what its rate cap is counted as. */
+  const action = name.replace(/-/g, "_");
+
   it("401 signed out, before anything is read", async () => {
     state.auth.mockResolvedValueOnce({
       ok: false,
@@ -215,7 +219,7 @@ describe.each(ROUTES)("POST /api/student/%s: the shared checks", (_name, call) =
   });
 
   it("409 without a place in the waiting line, and no vendor is asked", async () => {
-    state.keepPlace.mockResolvedValue(false);
+    state.keepPlace.mockResolvedValue({ hasPlace: false });
     const res = await call();
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: "Your place in the call line has ended. Please join again." });
@@ -225,7 +229,7 @@ describe.each(ROUTES)("POST /api/student/%s: the shared checks", (_name, call) =
   it("the place is checked (and so refreshed) once per request, for the student, the attempt and the stage", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ access_token: "jwt-1", expires_in: 30 }), { status: 200 }));
     await call({ attemptId: " attempt-1 ", stage: "objections", text: "Hi." });
-    expect(state.keepPlace.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage: "objections" }]]);
+    expect(state.keepPlace.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage: "objections" }, action]]);
   });
 
   it("the check runs alongside the attempt lookup, not after it: the request waits for no second round trip", async () => {
@@ -249,9 +253,18 @@ describe.each(ROUTES)("POST /api/student/%s: the shared checks", (_name, call) =
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("past the route's rate cap: 429 with the sentence and the wait, and no vendor is asked", async () => {
+    state.keepPlace.mockResolvedValue({ hasPlace: true, refusal: { retryAfterSeconds: 9, windowSeconds: 60 } });
+    const res = await call();
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("9");
+    expect(await res.json()).toEqual({ error: "You're going a bit fast. Please wait a moment and try again.", retryAfterSeconds: 9 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("someone else's attempt is still 404, whatever the place check says; signed out or the flag off never asks for the place", async () => {
     state.attempt = null;
-    state.keepPlace.mockResolvedValue(false);
+    state.keepPlace.mockResolvedValue({ hasPlace: false });
     expect((await call()).status).toBe(404);
 
     state.keepPlace.mockClear();

@@ -20,8 +20,11 @@ export const LOGIN_FAILURE_TABLE = "student_login_failures";
 export const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
 /** Failures per username in the window; the next attempt gets 429. */
 export const LOGIN_FAILURES_PER_USERNAME_MAX = 10;
-/** Failures per client IP in the window; the next attempt gets 429. */
-export const LOGIN_FAILURES_PER_IP_MAX = 30;
+/**
+ * Failures per client IP in the window; the next attempt gets 429. 300, not less: a whole
+ * class may reach the site through one address, and its mistyped passwords add up.
+ */
+export const LOGIN_FAILURES_PER_IP_MAX = 300;
 /** Longest username kept as a limit key (real usernames are far shorter), so a huge input can't bloat the table. */
 const USERNAME_KEY_MAX_CHARS = 100;
 

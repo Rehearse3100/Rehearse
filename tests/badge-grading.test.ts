@@ -333,6 +333,50 @@ describe("completeStage", () => {
     );
   });
 
+  it("the stage is already being saved (429 with a short wait): waits as told, asks once more, and returns the saved result", async () => {
+    vi.useFakeTimers();
+    try {
+      const busy = { ok: false, status: 429, clone: () => busy, json: async () => ({ error: "Your work is already being saved. Please wait a moment.", retryAfterSeconds: 12 }) };
+      const fetchMock = vi.fn().mockResolvedValueOnce(busy).mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ nextStage: "discovery", totalScore: 61 }) });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const saved = completeStage("attempt-1", "prospecting", undefined, undefined, "t");
+      await vi.advanceTimersByTimeAsync(11_999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(saved).resolves.toEqual({ nextStage: "discovery", totalScore: 61 });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      // The same request both times.
+      expect(fetchMock.mock.calls[1]).toEqual(fetchMock.mock.calls[0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a rate limit with a long wait is not sat out: the server's sentence is the error, and nothing is asked twice", async () => {
+    const limited = { ok: false, status: 429, clone: () => limited, json: async () => ({ error: "You're going a bit fast. Please wait a moment and try again.", retryAfterSeconds: 480 }) };
+    const fetchMock = vi.fn().mockResolvedValue(limited);
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(completeStage("attempt-1", "close", 0, "f", "t")).rejects.toThrow("You're going a bit fast. Please wait a moment and try again.");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("still being saved after the second ask: the server's sentence is the error (asked twice, never a third time)", async () => {
+    vi.useFakeTimers();
+    try {
+      const busy = { ok: false, status: 429, clone: () => busy, json: async () => ({ error: "Your work is already being saved. Please wait a moment.", retryAfterSeconds: 3 }) };
+      const fetchMock = vi.fn().mockResolvedValue(busy);
+      vi.stubGlobal("fetch", fetchMock);
+      const saved = completeStage("attempt-1", "prospecting", undefined, undefined, "t");
+      const failure = expect(saved).rejects.toThrow("Your work is already being saved. Please wait a moment.");
+      await vi.advanceTimersByTimeAsync(3_000);
+      await failure;
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends no background request when badges are not pending (legacy)", async () => {
     const legacyReply = { nextStage: "presentation", totalScore: 72 };
     const fetchMock = vi.fn().mockResolvedValueOnce(savedReply(legacyReply));

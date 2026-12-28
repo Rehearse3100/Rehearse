@@ -3,15 +3,19 @@
  * Keeps the throwaway /tester/ai-call page (app/tester/ai-call/) removable with no
  * effect on the project:
  * - from the project, files in app/tester/ai-call/ import only the shared call modules
- *   lib/call-config.ts, lib/call-clock.ts and lib/server/call-brain.ts (what those import is
- *   theirs, not the tester's); otherwise only installed packages (React, Next.js,
+ *   lib/call-config.ts, lib/call-clock.ts and lib/server/call-brain.ts, plus the two its
+ *   routes need to be safe on the live site, where the tester flag is on too: the student
+ *   sign-in check (lib/api-auth.ts) and the rate limits (lib/server/action-limits.ts)
+ *   (what those import is theirs, not the tester's); otherwise only installed packages (React, Next.js,
  *   @anam-ai/js-sdk, openai…) or files inside the folder: no other "@/…", no relative path
  *   outside the folder, no absolute path. Type-only imports count too;
- * - no project file outside app/tester/ imports from app/tester/.
+ * - no project file outside app/tester/ imports from app/tester/, except the page's own
+ *   route test, tests/tester-ai-call-routes.test.ts.
  * Reads source files only (static, re-export, side-effect and dynamic imports and
  * require); skips node_modules and dot folders (.next, .git, .claude, .eval). No
  * network, no database.
- * Removing the page: delete app/tester/ai-call/, this test, and the "AI call test"
+ * Removing the page: delete app/tester/ai-call/, this test,
+ * tests/tester-ai-call-routes.test.ts, and the "AI call test"
  * option in app/student/dashboard/TestShortcutsDropdown.tsx.
  */
 
@@ -23,11 +27,16 @@ const ROOT = path.resolve(__dirname, "..");
 const TESTER_ROOT = path.join(ROOT, "app", "tester");
 const TESTER_DIR = path.join(TESTER_ROOT, "ai-call");
 const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
+/** The page's own route test: the one file outside app/tester/ that may import from it (deleted with the page). */
+const TESTER_ROUTES_TEST = path.join(ROOT, "tests", "tester-ai-call-routes.test.ts");
 /** The only project modules the tester may import (paths without the extension). */
 const ALLOWED_PROJECT_MODULES = [
   path.join(ROOT, "lib", "call-config"),
   path.join(ROOT, "lib", "call-clock"),
   path.join(ROOT, "lib", "server", "call-brain"),
+  // The two routes require a signed-in student and are rate-limited.
+  path.join(ROOT, "lib", "api-auth"),
+  path.join(ROOT, "lib", "server", "action-limits"),
 ];
 
 // ── Scanning ───
@@ -85,7 +94,7 @@ function insideImportProblem(file: string, spec: string, installed: ReadonlySet<
   if (spec.startsWith("@/")) {
     return isAllowedProjectModule(path.join(ROOT, spec.slice(2)))
       ? null
-      : "imports the project through @/ (only lib/call-config, lib/call-clock and lib/server/call-brain are allowed)";
+      : "imports the project through @/ (only lib/call-config, lib/call-clock, lib/server/call-brain, lib/api-auth and lib/server/action-limits are allowed)";
   }
   if (spec.startsWith(".")) {
     const target = path.resolve(path.dirname(file), spec);
@@ -137,6 +146,11 @@ describe("the /tester/ai-call page stands alone", () => {
     expect(insideImportProblem(pageFile, "@/lib/server/call-brain", installed)).toBeNull();
     expect(insideImportProblem(pageFile, "../../../lib/call-config", installed)).toBeNull();
     expect(insideImportProblem(pageFile, "@/lib/call-config.ts", installed)).toBeNull();
+    // The sign-in check and the rate limits, for the two routes; nothing else of the server's.
+    expect(insideImportProblem(pageFile, "@/lib/api-auth", installed)).toBeNull();
+    expect(insideImportProblem(pageFile, "@/lib/server/action-limits", installed)).toBeNull();
+    expect(insideImportProblem(pageFile, "@/lib/server/call-places", installed)).not.toBeNull();
+    expect(insideImportProblem(pageFile, "@/lib/student-session", installed)).not.toBeNull();
     expect(insideImportProblem(pageFile, "@/lib/server/call-prompt", installed)).not.toBeNull();
     expect(insideImportProblem(pageFile, "@/lib/server/tempo-call-cards", installed)).not.toBeNull();
     expect(insideImportProblem(pageFile, "@/lib/server/persona-prompts", installed)).not.toBeNull();
@@ -156,7 +170,7 @@ describe("the /tester/ai-call page stands alone", () => {
     expect(reachesTesterFolder(outsideFile, "next/navigation")).toBe(false);
   });
 
-  it("no file in app/tester/ai-call/ imports from the project (but the three shared call modules) or anything outside its folder", () => {
+  it("no file in app/tester/ai-call/ imports from the project (but the three shared call modules, the sign-in check and the rate limits) or anything outside its folder", () => {
     expect(existsSync(path.join(TESTER_DIR, "page.tsx"))).toBe(true);
     const installed = installedPackages();
     const files = sourceFilesUnder(TESTER_DIR);
@@ -172,8 +186,8 @@ describe("the /tester/ai-call page stands alone", () => {
     expect(problems).toEqual([]);
   });
 
-  it("no file outside app/tester/ imports from it", () => {
-    const outside = sourceFilesUnder(ROOT).filter((file) => !isInside(TESTER_ROOT, file));
+  it("no file outside app/tester/ imports from it (but the page's own route test)", () => {
+    const outside = sourceFilesUnder(ROOT).filter((file) => !isInside(TESTER_ROOT, file) && file !== TESTER_ROUTES_TEST);
     expect(outside.length).toBeGreaterThan(100);
     const problems = outside.flatMap((file) =>
       moduleSpecifiers(readFileSync(file, "utf8"))

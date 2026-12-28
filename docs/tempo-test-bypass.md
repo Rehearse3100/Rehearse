@@ -1,7 +1,8 @@
 # Tempo — test gate bypass (all 5 stages)
 
-Local-only shortcut for faster Tempo testing across Prospecting → Discovery →
-Presentation → Objections → Negotiation. **Gate logic is not weakened** — each
+Shortcut for faster Tempo testing across Prospecting → Discovery →
+Presentation → Objections → Negotiation. **It is not local only: the flag is also on in
+the live Vercel deployment** (see "The flag is on in the live deployment" below). **Gate logic is not weakened** — each
 gate keeps its normal condition and gains one short-circuit when the bypass is on.
 
 ## How to enable
@@ -45,9 +46,30 @@ Any value other than the exact string `true` (including `false`, empty, or absen
 
 If the amber banner is missing and gates still block: confirm `.env.local` has the exact line, then **restart** the dev server.
 
-## Never set this in production
+## The flag is on in the live deployment
 
-**Do not** put `TEMPO_TEST_BYPASS_GATES` in Vercel, any deployment environment, `.env.example`, committed env files, or deployment scripts.
+This note used to say the flag must never be set in production. In fact
+`TEMPO_TEST_BYPASS_GATES=true` **is set in the live Vercel deployment** (corrected
+2026-12-28). While it is, on the live site and for every signed-in student:
+
+- every gate in the table below is bypassed, and the amber banner shows;
+- `?teststage=` jumps and `?callio=split` / `split-face` work;
+- **Skip Call (test)** completes a call stage without a call;
+- `call-turn` skips its stage check, and `complete-stage` skips its once-only and
+  stage-order rules (a stage can be sent again and replaces its score);
+- the Data Room's 300-question cap is skipped (its 20-a-minute cap still applies);
+- the tester page `/tester/ai-call` is served. Its two routes need a signed-in student
+  and are rate-limited (they used to need no sign-in at all);
+- live calls are on the waiting line named `test`, and the rate-limit counters carry the
+  prefix `test:`. A local server with the flag on shares both with the live site.
+
+The rate limits and the waiting line themselves apply with the flag on or off.
+
+To turn it off on the live site: remove the variable in Vercel and redeploy. Before that,
+set the limit of the `live` line (`public.call_lines`), because the live site's calls
+move to it.
+
+**Do not** put `TEMPO_TEST_BYPASS_GATES` in `.env.example`, committed env files, or deployment scripts.
 
 ## Gates affected
 
@@ -138,10 +160,10 @@ Join asks `POST /api/student/call-place`, and the call starts when the answer is
 This is the same with the bypass on and for every `callio` choice; the bypass does not
 skip it.
 
-- **A server running with the bypass on uses its own line, `test`.** The real site uses
-  `live`. They share the database and nothing else: a test call never takes a live place,
-  and a full live line never holds up a test. Each line has its own limit, a row in
-  `public.call_lines`.
+- **Every server running with the bypass on uses the line `test`;** a server without it
+  uses `live`. Each line has its own limit, a row in `public.call_lines`. The live
+  deployment has the bypass on, so today the live site is on `test` too: a local test
+  with the bypass on shares that line and its limit with the live site.
 - **Set the test line's limit to 1** (in the Supabase SQL Editor):
   `INSERT INTO public.call_lines (line, place_limit) VALUES ('test', 1) ON CONFLICT (line) DO UPDATE SET place_limit = EXCLUDED.place_limit;`
   A line with no row lets nobody in: Join shows "We couldn't check the call line. Please

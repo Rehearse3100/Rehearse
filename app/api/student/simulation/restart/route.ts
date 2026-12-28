@@ -6,7 +6,9 @@
  * Data Room chat message count (data_room_chat_usage) is kept (2026-11-08): the
  * attempt id stays the same, so the 300-question cap carries over.
  * Called when a student clicks "Restart Simulation".
- * Requires a valid student session cookie.
+ * Requires a valid student session cookie. Restarts are rate-limited per student (429;
+ * lib/server/action-limits.ts): a restart clears every score, so it must not run in a
+ * loop. A database error is logged here; the browser gets only a generic sentence.
  *
  * POST body: { attemptId, simulationId, classId }
  * Returns: { success: true, newAttemptId: string }
@@ -15,6 +17,7 @@
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import { ATTEMPT_STATUS } from "@/lib/constants";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import { createServiceClient } from "@/lib/supabase/server";
 import type { RestartSimulationResponse } from "@/types";
 
@@ -56,15 +59,22 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     const supabase = createServiceClient();
 
-    const { data: attempt, error: attemptError } = await supabase
-      .from("attempts")
-      .select("id, student_id, simulation_id, class_id, status")
-      .eq("id", attemptId)
-      .eq("student_id", auth.session.studentId)
-      .single();
+    // The rate check runs beside the attempt lookup.
+    const [{ data: attempt, error: attemptError }, limit] = await Promise.all([
+      supabase
+        .from("attempts")
+        .select("id, student_id, simulation_id, class_id, status")
+        .eq("id", attemptId)
+        .eq("student_id", auth.session.studentId)
+        .single(),
+      takeAction(studentSubject(auth.session.studentId), "restart"),
+    ]);
 
     if (attemptError || !attempt) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+    if (!limit.ok) {
+      return limit.response;
     }
 
     if (attempt.simulation_id !== simulationId) {
@@ -94,7 +104,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (deleteScoresError) {
       console.error("[simulation/restart] delete scores", deleteScoresError);
       return NextResponse.json(
-        { error: deleteScoresError.message || "Could not clear stage progress." },
+        { error: "Could not clear stage progress." },
         { status: 500 }
       );
     }
@@ -107,7 +117,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (deleteCrmLogsError) {
       console.error("[simulation/restart] delete crm logs", deleteCrmLogsError);
       return NextResponse.json(
-        { error: deleteCrmLogsError.message || "Could not clear CRM logs." },
+        { error: "Could not clear CRM logs." },
         { status: 500 }
       );
     }
@@ -120,7 +130,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (deleteCrmAccountNotesError) {
       console.error("[simulation/restart] delete crm account notes", deleteCrmAccountNotesError);
       return NextResponse.json(
-        { error: deleteCrmAccountNotesError.message || "Could not clear CRM account notes." },
+        { error: "Could not clear CRM account notes." },
         { status: 500 }
       );
     }
@@ -133,7 +143,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (deleteCrmContactNotesError) {
       console.error("[simulation/restart] delete crm contact notes", deleteCrmContactNotesError);
       return NextResponse.json(
-        { error: deleteCrmContactNotesError.message || "Could not clear CRM contact notes." },
+        { error: "Could not clear CRM contact notes." },
         { status: 500 }
       );
     }
@@ -148,7 +158,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       if (!isMissingTableError(deleteCrmLeadsError)) {
         console.error("[simulation/restart] delete crm leads", deleteCrmLeadsError);
         return NextResponse.json(
-          { error: deleteCrmLeadsError.message || "Could not clear CRM leads." },
+          { error: "Could not clear CRM leads." },
           { status: 500 }
         );
       }
@@ -185,7 +195,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (resetError) {
       console.error("[simulation/restart] reset", resetError);
       return NextResponse.json(
-        { error: resetError.message || "Could not restart simulation." },
+        { error: "Could not restart simulation." },
         { status: 500 }
       );
     }
@@ -197,8 +207,8 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     return NextResponse.json(payload);
   } catch (err) {
+    // The detail stays in the server log; the browser gets a generic sentence.
     console.error("[simulation/restart] unexpected", err);
-    const message = err instanceof Error ? err.message : "Could not restart simulation.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: "Could not restart simulation." }, { status: 500 });
   }
 }

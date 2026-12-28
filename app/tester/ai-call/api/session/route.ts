@@ -1,7 +1,7 @@
 /**
  * route.ts — POST /tester/ai-call/api/session (TESTER ONLY)
- * The tester page's own Anam session token, so the avatar works with no attempt id and no
- * sign-in. A small copy of what POST /api/student/anam-session does (that route and
+ * The tester page's own Anam session token, so the avatar works with no attempt id.
+ * A small copy of what POST /api/student/anam-session does (that route and
  * lib/tempo-anam-config.ts are untouched and not imported):
  * 1. read the stage's avatar and voice ids from the Tempo simulations row
  *    (anam_avatar_ids / anam_voice_ids), over Supabase's REST API with the service role
@@ -12,15 +12,20 @@
  *    the persona's voiceDetectionOptions from CALL_TIMINGS in lib/call-config.ts and
  *    maxSessionLengthSeconds (anamMaxSessionLengthSeconds: the backstop plus 60 s).
  *
- * 404 unless tester mode is on (the same check as page.tsx). Tester mode is local only
- * (docs/tempo-test-bypass.md). Reads one row, writes nothing.
+ * 404 unless tester mode is on (the same check as page.tsx). Tester mode is NOT local
+ * only: the flag is on in the live deployment too, so this route is reachable there. It
+ * therefore needs a signed-in student (401 otherwise) and is rate-limited per student
+ * (429; lib/server/action-limits.ts). Its sessions are outside the waiting line for live
+ * calls. Reads one row; writes nothing but that count.
  *
  * Body: { stage: "discovery" | "objections" }. Response: { sessionToken, avatarId }.
  * Errors are short messages of its own; what Anam or Supabase said is logged here only.
  */
 
 import { NextResponse } from "next/server";
+import { requireStudentApi } from "@/lib/api-auth";
 import { CALL_TIMINGS, anamMaxSessionLengthSeconds } from "@/lib/call-config";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 
 export const dynamic = "force-dynamic";
 
@@ -86,6 +91,11 @@ export async function POST(request: Request): Promise<NextResponse> {
   if (process.env.TEMPO_TEST_BYPASS_GATES !== "true") {
     return NextResponse.json({ error: "Not found." }, { status: 404 });
   }
+  // Signed-in students only: with the flag on, the live site serves this route.
+  const auth = await requireStudentApi();
+  if (!auth.ok) {
+    return auth.response;
+  }
 
   try {
     let body: unknown;
@@ -97,6 +107,12 @@ export async function POST(request: Request): Promise<NextResponse> {
     const stage = body && typeof body === "object" ? (body as Record<string, unknown>).stage : undefined;
     if (!isTesterStage(stage)) {
       return NextResponse.json({ error: "stage must be 'discovery' or 'objections'." }, { status: 400 });
+    }
+
+    // Capped per student, before anything is asked of the vendor.
+    const limit = await takeAction(studentSubject(auth.session.studentId), "test_call_session");
+    if (!limit.ok) {
+      return limit.response;
     }
 
     const anamKey = process.env.ANAM_API_KEY?.trim();

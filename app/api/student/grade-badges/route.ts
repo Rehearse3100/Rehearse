@@ -10,12 +10,14 @@
  * opening-message review (lib/server/tempo-prospecting-grading.ts). A review still
  * pending is graded once more first; the recomputed Prospecting score is saved with the
  * badges, and attempts.total_score is re-summed from the stage scores.
+ * Rate-limited per student (429; lib/server/action-limits.ts).
  */
 
 import { randomUUID } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import { gradeTempoProspectingBadges } from "@/lib/server/tempo-prospecting-grading";
 import { createServiceClient } from "@/lib/supabase/server";
 import {
@@ -74,12 +76,16 @@ export async function POST(request: Request): Promise<NextResponse> {
   try {
     const supabase = createServiceClient();
 
-    const { data: attempt } = await supabase
-      .from("attempts")
-      .select("id, class_id, simulation_id, simulations(title)")
-      .eq("id", attemptId)
-      .eq("student_id", auth.session.studentId)
-      .maybeSingle();
+    // The rate check runs beside the attempt lookup.
+    const [{ data: attempt }, limit] = await Promise.all([
+      supabase
+        .from("attempts")
+        .select("id, class_id, simulation_id, simulations(title)")
+        .eq("id", attemptId)
+        .eq("student_id", auth.session.studentId)
+        .maybeSingle(),
+      takeAction(studentSubject(auth.session.studentId), "badge_grading"),
+    ]);
 
     if (
       !attempt ||
@@ -90,6 +96,9 @@ export async function POST(request: Request): Promise<NextResponse> {
       )
     ) {
       return NextResponse.json({ error: "Not found." }, { status: 404 });
+    }
+    if (!limit.ok) {
+      return limit.response;
     }
 
     // ── Claim: one conditional UPDATE; only pending or stale-grading rows match ───

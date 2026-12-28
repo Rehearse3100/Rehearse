@@ -3,8 +3,10 @@
  * The Atmee avatar session behind the separate call I/O's face (lib/call-io-atmee.ts).
  * Both methods run the shared checks first (lib/server/call-io-access.ts: a signed-in
  * student, the test bypass flag, their own Tempo attempt, a call stage). POST also needs
- * the student's place in the waiting line (409 without one); DELETE does not, so a
- * session can always be ended.
+ * the student's place in the waiting line (409 without one) and is rate-limited (429);
+ * DELETE needs neither, so a session can always be ended. A Join allows only a few
+ * session starts (lib/server/call-places.ts): POST asks before it asks Atmee and counts
+ * once Atmee has started a session; a warming answer is never counted.
  *
  * POST { attemptId, stage } — starts an avatar-only session in a room Atmee hosts, with
  * the server-only key (lib/server/call-face-config.ts) and that stage's avatar, which is
@@ -28,7 +30,9 @@
 import { NextResponse } from "next/server";
 import { anamMaxSessionLengthSeconds, CALL_TIMINGS, type CallPersona } from "@/lib/call-config";
 import type { CallIOStage } from "@/lib/call-io";
+import { CALL_PLACE_ENDED_MESSAGE } from "@/lib/call-place";
 import { checkCallIOAccess } from "@/lib/server/call-io-access";
+import { countCallSessionStart, mayStartCallSession } from "@/lib/server/call-places";
 import { ATMEE_API_URL, readCallFaceKey } from "@/lib/server/call-face-config";
 
 export const dynamic = "force-dynamic";
@@ -111,11 +115,12 @@ function retryAfterSeconds(response: Response): number {
  */
 export async function POST(request: Request): Promise<NextResponse> {
   try {
-    const access = await checkCallIOAccess(request);
+    const access = await checkCallIOAccess(request, { action: "call_face_session" });
     if (!access.ok) {
       return access.response;
     }
     const { attemptId, stage, avatarId } = access;
+    const owner = { studentId: access.studentId, attemptId, stage };
 
     const apiKey = readCallFaceKey();
     if (!apiKey) {
@@ -127,6 +132,11 @@ export async function POST(request: Request): Promise<NextResponse> {
         `[call-face-session] the simulation has no avatar id for stage '${stage}' (simulations.call_avatar_ids).`
       );
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
+    }
+
+    // A Join allows only a few session starts: asked before Atmee is.
+    if (!(await mayStartCallSession(owner))) {
+      return NextResponse.json({ error: CALL_PLACE_ENDED_MESSAGE }, { status: 409 });
     }
 
     // One session per browser, attempt and stage: an earlier one (a reload) is ended
@@ -170,6 +180,15 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (!SESSION_ID_PATTERN.test(sessionId) || !roomUrl || !roomToken) {
       console.error("[call-face-session] start returned no session, room address or token.");
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 502 });
+    }
+
+    // Counted now that Atmee has started one. If a request sent at the same moment took
+    // the place's last start, this session is ended and not handed out.
+    if (!(await countCallSessionStart(owner))) {
+      await endAtmeeSession(apiKey, sessionId).catch((error: unknown): void => {
+        console.error("[call-face-session] ending the uncounted session failed:", error);
+      });
+      return NextResponse.json({ error: CALL_PLACE_ENDED_MESSAGE }, { status: 409 });
     }
 
     const response = NextResponse.json({ roomUrl, roomToken });

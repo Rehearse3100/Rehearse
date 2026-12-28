@@ -11,7 +11,9 @@
  *   { status: "active" }                 they have a place: the call may run
  *   { status: "waiting", position }      they are in line; position 1 is next
  *   { status: "elsewhere" }              they hold a place in another tab or device
- * 401 signed out, 400 for a bad body, 404 when the attempt isn't the student's own, 500
+ * 401 signed out, 400 for a bad body, 404 when the attempt isn't the student's own, 429
+ * past the caps on joining and on checking (lib/server/action-limits.ts: so nobody can
+ * re-join for ever, or hammer the line), 500
  * otherwise (a line with no limit set included). The limit and the number of calls
  * running are never in an answer, and no database error text is either.
  *
@@ -22,6 +24,7 @@
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import { isCallPlaceHolder } from "@/lib/call-place";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import { claimCallPlace, releaseCallPlace } from "@/lib/server/call-places";
 import { isAnamSessionStage } from "@/lib/tempo-anam-config";
 
@@ -69,6 +72,12 @@ export async function POST(request: Request): Promise<NextResponse> {
       typeof isJoin !== "boolean"
     ) {
       return NextResponse.json({ error: INVALID_ERROR }, { status: 400 });
+    }
+
+    // Joins are capped per hour and day, and the page's own checks per minute.
+    const limit = await takeAction(studentSubject(auth.session.studentId), isJoin ? "call_join" : "call_line_check");
+    if (!limit.ok) {
+      return limit.response;
     }
 
     const claim = await claimCallPlace({

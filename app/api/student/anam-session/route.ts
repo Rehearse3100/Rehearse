@@ -9,7 +9,9 @@
  * Anam session runs longer than that; every other session's personaConfig is unchanged.
  * The student must hold a place in the waiting line for this attempt and stage (409
  * otherwise; lib/server/call-places.ts), checked before anything is asked of Anam; the
- * check also refreshes the place.
+ * check also refreshes the place. A Join allows only a few session starts: the same check
+ * asks for one before Anam is asked, and the start is counted once Anam has given a
+ * token (a token that is not counted is not handed out).
  * Errors from Supabase or Anam are
  * logged on the server; the browser gets only a generic message, never their text.
  */
@@ -19,7 +21,7 @@ import { requireStudentApi } from "@/lib/api-auth";
 import { CALL_TIMINGS, anamMaxSessionLengthSeconds, type CallPersona } from "@/lib/call-config";
 import { CALL_PLACE_ENDED_MESSAGE } from "@/lib/call-place";
 import { TEMPO_SIMULATION_ID } from "@/lib/constants";
-import { keepCallPlace } from "@/lib/server/call-places";
+import { countCallSessionStart, mayStartCallSession } from "@/lib/server/call-places";
 import {
   ANAM_CUSTOM_CLIENT_LLM_ID,
   getAnamAvatarId,
@@ -97,8 +99,10 @@ export async function POST(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
     }
 
-    // No call without a place in the waiting line (the same statement refreshes the place).
-    if (!(await keepCallPlace({ studentId: auth.session.studentId, attemptId, stage }))) {
+    // No call without a place in the waiting line, and a Join allows only a few session
+    // starts (the same statement refreshes the place).
+    const placeOwner = { studentId: auth.session.studentId, attemptId, stage };
+    if (!(await mayStartCallSession(placeOwner))) {
       return NextResponse.json({ error: CALL_PLACE_ENDED_MESSAGE }, { status: 409 });
     }
 
@@ -199,6 +203,12 @@ export async function POST(request: Request): Promise<NextResponse> {
         { error: "Anam returned no session token." },
         { status: 502 }
       );
+    }
+
+    // Counted now that Anam has given a token. If a request sent at the same moment took
+    // the place's last start, this token is not handed out (so it never becomes a session).
+    if (!(await countCallSessionStart(placeOwner))) {
+      return NextResponse.json({ error: CALL_PLACE_ENDED_MESSAGE }, { status: 409 });
     }
 
     return NextResponse.json({ sessionToken, avatarId });

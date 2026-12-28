@@ -14,7 +14,8 @@
  * asks at once when the tab comes back. During a call the page always counts as there.
  * A request that gets no answer changes nothing except at Join (the first check fails) and
  * on the waiting screen (it says so and keeps asking): only a clear answer from the server
- * ends a call. One request at a time.
+ * ends a call. One request at a time. "Too many requests" (429) at Join fails with the
+ * server's own sentence for the student; on a later check it counts as no answer.
  *
  * Generic: it knows an attempt, a stage name and this tab's key, and no simulation or vendor.
  */
@@ -134,6 +135,8 @@ export function useCallPlace({ attemptId, stage }: CallPlaceOptions): CallPlace 
       const isReady = viewRef.current.status === "active" || document.visibilityState === "visible";
 
       let answer: CallPlaceReply | "refused" | null = null;
+      /** The server's sentence when it refuses a Join for being one too many (429). */
+      let refusedMessage: string | undefined;
       try {
         mayHoldPlaceRef.current = true;
         const response = await fetch(CALL_PLACE_ENDPOINT, {
@@ -144,6 +147,14 @@ export function useCallPlace({ attemptId, stage }: CallPlaceOptions): CallPlace 
         });
         if (response.ok) {
           answer = readCallPlaceReply(await response.json().catch((): null => null));
+        } else if (response.status === 429) {
+          // Too many requests. At Join the student is told, in the server's words. A check
+          // while in line or in a call counts as no answer: it never costs a turn or a call.
+          if (viewRef.current.status === "joining") {
+            const body = (await response.json().catch((): null => null)) as { error?: unknown } | null;
+            refusedMessage = typeof body?.error === "string" && body.error ? body.error : undefined;
+            answer = "refused";
+          }
         } else if (response.status >= 400 && response.status < 500) {
           answer = "refused";
         }
@@ -164,7 +175,7 @@ export function useCallPlace({ attemptId, stage }: CallPlaceOptions): CallPlace 
         answer === null
           ? viewAfterNoAnswer(viewRef.current)
           : answer === "refused"
-            ? viewAfterRefusal(viewRef.current)
+            ? viewAfterRefusal(viewRef.current, refusedMessage)
             : viewAfterReply(viewRef.current, answer);
       show(next);
       if (next.status === "lost" || next.status === "failed") {

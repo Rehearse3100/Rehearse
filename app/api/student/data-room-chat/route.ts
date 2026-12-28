@@ -21,6 +21,8 @@
  * Before anything else, every question
  * passes the safety checks (lib/data-room-chat-guard.ts), each refusal a fixed reply:
  * over 500 characters; the attempt's message limits (not in tester mode; fail open);
+ * the student's questions per minute (HTTP 429; tester mode too;
+ * lib/server/action-limits.ts), checked beside the others;
  * then it is counted; OpenAI moderation (self-harm or other flags; errors carry on);
  * mostly non-Latin letters; and the router's own "not English" verdict. Independent
  * steps run at the same time and their results are read in that order (2026-11-08):
@@ -176,6 +178,7 @@ import {
   type ScopeIndex,
   type ScopedAnswer,
 } from "@/lib/data-room-chat-scope";
+import { studentSubject, takeAction } from "@/lib/server/action-limits";
 import { createServiceClient } from "@/lib/supabase/server";
 import { parseResearchFindings } from "@/lib/data-room-research-topics";
 import { isGateBypassEnabled } from "@/lib/tempo-test-bypass";
@@ -499,7 +502,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     // limit (not in tester mode) and moderation on the message only (errors carry on).
     // Their results are read in the usual order below: attempt, limit, moderation.
     const isTesterMode = isGateBypassEnabled();
-    const [{ data: attempt, error: attemptError }, limit, moderation] = await timed(
+    const [{ data: attempt, error: attemptError }, limit, moderation, rate] = await timed(
       times,
       "attemptLimitModeration",
       Promise.all([
@@ -511,11 +514,16 @@ export async function POST(request: Request): Promise<NextResponse> {
           .maybeSingle(),
         isTesterMode ? Promise.resolve(null) : checkUsageLimits(supabase, attemptId),
         moderateMessage(openai, newMessage),
+        // Questions per minute, per student (tester mode too; lib/server/action-limits.ts).
+        takeAction(studentSubject(auth.session.studentId), "data_room_message"),
       ])
     );
 
     if (attemptError || !attempt) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+    if (!rate.ok) {
+      return rate.response;
     }
 
     // 2. Limits (not in tester mode): refused replies are not counted; fails open.
