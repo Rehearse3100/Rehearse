@@ -2,6 +2,10 @@
  * ObjectionHandlingStage.tsx
  * Stage 4 of the Tempo simulation — live Anam video call with Dr. Saul Kim.
  * Flow: pre-call lobby → active video call → auto-submit (no post-call form).
+ * Join asks for a place in the waiting line for live calls first (hooks/useCallPlace.ts):
+ * the call starts when the student has one, and until then the waiting screen
+ * (CallWaitingRoom) shows in the lobby's place. The place is given back when the call
+ * ends or fails.
  * Objection tracker is live in-call feedback derived from the transcript.
  * After the call, the Negotiation handoff pop-up opens once the stage is saved; after a
  * crisis ending the 988 notice comes first (lib/tempo-post-call.ts).
@@ -11,6 +15,7 @@
 "use client";
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { CallWaitingRoom } from "@/components/call/CallWaitingRoom";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { HandoffModal } from "@/components/tempo/HandoffModal";
 import { ReferenceLibraryDrawer } from "@/components/tempo/ReferenceLibraryDrawer";
@@ -25,10 +30,12 @@ import {
 } from "@/components/tempo/stages/ObjectionHandlingLobby";
 import { ObjectionHandlingStageLayout } from "@/components/tempo/stages/ObjectionHandlingStageLayout";
 import { ObjectionHandlingTopBar } from "@/components/tempo/stages/ObjectionHandlingTopBar";
+import { useCallPlace } from "@/hooks/useCallPlace";
 import { resumePlaybackContext } from "@/lib/audio-playback";
 import { completeStage } from "@/lib/attempt-actions";
 import type { CallSessionEndReason } from "@/lib/call-config";
-import { wakeCallIO, type CallIOProvider } from "@/lib/call-io-provider";
+import type { CallIOProvider } from "@/lib/call-io-provider";
+import { CALL_PLACE_FAILED_MESSAGE, isInCallLine } from "@/lib/call-place";
 import {
   EMPTY_TRACKER,
   type ObjectionHandlingPhase,
@@ -87,13 +94,10 @@ export function ObjectionHandlingStage({
 
   const submittingRef = useRef(false);
 
-  // The lobby is showing: a call I/O that needs time to get ready (an avatar waking up)
-  // starts on it now. The live call's own provider has nothing to do here.
-  useEffect(() => {
-    if (phase === "lobby") {
-      wakeCallIO(callIOProvider, { attemptId, stage: "objections" });
-    }
-  }, [phase, callIOProvider, attemptId]);
+  /** The student's place in the waiting line for live calls. */
+  const place = useCallPlace({ attemptId, stage: "objections" });
+  const { join: joinCallLine, leave: leaveCallLine } = place;
+  const placeStatus = place.view.status;
 
   const objectionsMeta = TEMPO_HANDOFF_STAGE_META.objections;
   const negotiationMeta = TEMPO_HANDOFF_STAGE_META.negotiation;
@@ -106,14 +110,44 @@ export function ObjectionHandlingStage({
     setAudioStream(streams.audioStream);
     setVideoStream(streams.videoStream);
     void resumePlaybackContext();
-    setPhase("connecting");
-  }, []);
+    // The call starts once the waiting line gives this student a place (the effect below).
+    joinCallLine();
+  }, [joinCallLine]);
+
+  /** Out of the line and back to the lobby: the place goes back and the lobby's streams stop. */
+  const handleLeaveCallLine = useCallback((): void => {
+    leaveCallLine();
+    setAudioStream((prev) => {
+      prev?.getTracks().forEach((t) => t.stop());
+      return null;
+    });
+    setVideoStream((prev) => {
+      prev?.getTracks().forEach((t) => t.stop());
+      return null;
+    });
+  }, [leaveCallLine]);
+
+  // The waiting line answered. A place: the call starts, as it did at Join before. The
+  // first check failed: back to the lobby with the message.
+  useEffect(() => {
+    if (phase !== "lobby") {
+      return;
+    }
+    if (placeStatus === "active" && audioStream) {
+      setPhase("connecting");
+    } else if (placeStatus === "failed") {
+      handleLeaveCallLine();
+      setConnectError(CALL_PLACE_FAILED_MESSAGE);
+    }
+  }, [phase, placeStatus, audioStream, handleLeaveCallLine]);
 
   const handleCallActive = useCallback((): void => {
-    setPhase("active");
+    // Only a call that is still connecting becomes active (not one already sent back to the lobby).
+    setPhase((current) => (current === "connecting" ? "active" : current));
   }, []);
 
   const handleCallError = useCallback((message: string): void => {
+    leaveCallLine();
     setConnectError(message);
     setAudioStream((prev) => {
       prev?.getTracks().forEach((t) => t.stop());
@@ -124,7 +158,7 @@ export function ObjectionHandlingStage({
       return null;
     });
     setPhase("lobby");
-  }, []);
+  }, [leaveCallLine]);
 
   const handleCallEnded = useCallback(
     async (
@@ -139,6 +173,8 @@ export function ObjectionHandlingStage({
       }
       submittingRef.current = true;
 
+      // The call is over: its place in the waiting line goes to the next student.
+      leaveCallLine();
       setCallSeconds(seconds);
       dispatchPostCall({ type: "callEnded", endReason });
       setTranscript(entries);
@@ -165,7 +201,7 @@ export function ObjectionHandlingStage({
         submittingRef.current = false;
       }
     },
-    [attemptId]
+    [attemptId, leaveCallLine]
   );
 
   const handleNegotiationBegin = (): void => {
@@ -201,18 +237,23 @@ export function ObjectionHandlingStage({
           objectionTracker={objectionTracker}
           testBypass={testBypass}
           lobbySlot={
-            <ObjectionHandlingLobby
-              connectError={connectError}
-              onJoin={handleJoinCall}
-              testBypass={testBypass}
-              onSkipCall={handleSkipCall}
-            />
+            isInCallLine(place.view) ? (
+              <CallWaitingRoom view={place.view} onLeave={handleLeaveCallLine} />
+            ) : (
+              <ObjectionHandlingLobby
+                connectError={connectError}
+                onJoin={handleJoinCall}
+                testBypass={testBypass}
+                onSkipCall={handleSkipCall}
+              />
+            )
           }
           callSlot={
             (phase === "connecting" || phase === "active") && audioStream ? (
                 <ObjectionHandlingCallSession
                   attemptId={attemptId}
                   callIOProvider={callIOProvider}
+                  isPlaceLost={placeStatus === "lost"}
                   audioStream={audioStream}
                 videoStream={videoStream}
                 onActive={handleCallActive}

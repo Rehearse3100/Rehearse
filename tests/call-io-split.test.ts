@@ -12,7 +12,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAnamCallIO } from "@/lib/call-io-anam";
-import { CALL_IO_PROVIDER, CALL_IO_PROVIDERS, createCallIO, wakeCallIO } from "@/lib/call-io-provider";
+import { CALL_IO_PROVIDER, CALL_IO_PROVIDERS, createCallIO } from "@/lib/call-io-provider";
 import { testCallIOProvider } from "@/lib/tempo-test-bypass";
 
 // ── Avatar module, SDK and AudioContext mocks ───
@@ -243,30 +243,5 @@ describe("the \"split-face\" provider", () => {
       body: { attemptId: "attempt-9", stage: "discovery", text: "Go on." },
     });
     expect(audio.sourcesStarted).toBe(0);
-  });
-});
-
-// ── Waking in the lobby ───
-
-describe("wakeCallIO", () => {
-  it("\"split-face\" asks our server for the avatar's session while the student is in the lobby", async () => {
-    fetchMock.mockResolvedValue(new Response(JSON.stringify({ roomUrl: "wss://room.example", roomToken: "room-token" }), { status: 200 }));
-    wakeCallIO("split-face", { attemptId: "attempt-wake-1", stage: "objections" });
-    await flush();
-    expect(sent()).toEqual([
-      { url: "/api/student/call-face-session", body: { attemptId: "attempt-wake-1", stage: "objections" } },
-    ]);
-    // Asked once per attempt and stage, however often the lobby shows.
-    wakeCallIO("split-face", { attemptId: "attempt-wake-1", stage: "objections" });
-    await flush();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("the live call's provider and the voice-only call have nothing to wake", async () => {
-    for (const provider of ["anam", "split", undefined] as const) {
-      wakeCallIO(provider, { attemptId: "attempt-wake-2", stage: "discovery" });
-    }
-    await flush();
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

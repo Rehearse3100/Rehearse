@@ -30,8 +30,8 @@
  *   most that much is ever left.
  *
  * ── The session ───
- * waitUntilReady() gets a room pass (the lobby's, if wakeAtmeeFace already has a fresh
- * one), joins the room with the LiveKit browser library (loaded only here, on demand), and
+ * waitUntilReady() gets a room pass, joins the room with the LiveKit browser library
+ * (loaded only here, on demand), and
  * resolves true once the avatar's video is on the page; false after FACE_READY_WAIT_MS.
  * A V2 avatar can take minutes to start after a quiet period: meanwhile our route answers
  * 503 with the seconds to wait, and the request is tried again.
@@ -83,10 +83,6 @@ export const FACE_SAMPLE_RATE = 16_000;
 export const FACE_READY_WAIT_MS = 90_000;
 /** Sound is released to the avatar at most this far ahead of real time. */
 export const FACE_LEAD_MS = 1_000;
-/** A pass from the lobby is used only this long: Atmee ends a room nobody joined about a minute after the avatar. */
-export const WAKE_PASS_FRESH_MS = 45_000;
-/** How long the lobby keeps trying to wake a warming avatar. */
-const WAKE_WAIT_MS = 6 * 60_000;
 /** With no report of the first sound, the avatar is taken to start this long after the sound was sent. */
 const ASSUMED_START_DELAY_MS = 500;
 /** Added to the estimate of when a speech has finished playing. */
@@ -103,15 +99,10 @@ const MISSING_SESSION_MESSAGE = "Missing attempt ID or stage for the call.";
 /** Shown to the student when the avatar didn't come within FACE_READY_WAIT_MS. */
 const NOT_READY_MESSAGE = "The avatar is still waking up. Wait a minute, then join again.";
 
-// ── The room pass, and waking the avatar from the lobby ───
+// ── The room pass ───
 
 /** What our server hands back for one avatar session. */
-type RoomPass = { roomUrl: string; roomToken: string; at: number };
-
-/** The passes the lobby asked for, by attempt and stage (null: the wake-up failed). */
-const wokenPasses = new Map<string, Promise<RoomPass | null>>();
-
-const passKey = (session: CallIOSession): string => `${session.attemptId}:${session.stage}`;
+type RoomPass = { roomUrl: string; roomToken: string };
 
 function wait(ms: number): Promise<void> {
   return new Promise<void>((resolve: () => void): void => {
@@ -141,7 +132,7 @@ async function requestRoomPass(session: CallIOSession, giveUpAt: number): Promis
       if (!roomUrl || !roomToken) {
         throw new Error("The face session came back with no room.");
       }
-      return { roomUrl, roomToken, at: Date.now() };
+      return { roomUrl, roomToken };
     }
     const retryAfterSeconds =
       response.status === 503 && typeof body?.retryAfterSeconds === "number" ? body.retryAfterSeconds : null;
@@ -154,23 +145,6 @@ async function requestRoomPass(session: CallIOSession, giveUpAt: number): Promis
     }
     await wait(waitMs);
   }
-}
-
-/**
- * Wakes the avatar while the student is in the lobby: asks for a session now, trying again
- * while the avatar warms up, and keeps the pass for the call. Nothing is billed until our
- * side joins the room. One wake-up at a time per attempt and stage.
- * @param session - The student's attempt and the call stage
- */
-export function wakeAtmeeFace(session: CallIOSession): void {
-  const key = passKey(session);
-  if (wokenPasses.has(key)) {
-    return;
-  }
-  wokenPasses.set(
-    key,
-    requestRoomPass(session, Date.now() + WAKE_WAIT_MS).catch((): null => null)
-  );
 }
 
 /** Asks our server to end the session (it finishes even while the page is closing). */
@@ -606,30 +580,10 @@ export function createAtmeeFace(options: AtmeeFaceOptions): FacePart & { audioSi
     const video = elements.video;
     const audio = elements.audio;
 
-    // The lobby's pass, if it is still fresh; else a new one. A wake-up still under way is
-    // waited for (it stays in the map meanwhile, so a second Join waits for the same one).
-    const key = passKey(session);
-    const woken = wokenPasses.get(key);
     sessionToEnd = session;
-    let pass: RoomPass | null = null;
-    if (woken) {
-      pass = await woken;
-      if (wokenPasses.get(key) === woken) {
-        wokenPasses.delete(key);
-      }
-      if (forRun !== connectRun) {
-        // Given up while the avatar was still waking: its pass is kept for the next Join.
-        if (pass && !wokenPasses.has(key)) {
-          wokenPasses.set(key, Promise.resolve(pass));
-        }
-        return false;
-      }
-    }
-    if (!pass || Date.now() - pass.at > WAKE_PASS_FRESH_MS) {
-      pass = await requestRoomPass(session, startedAt + FACE_READY_WAIT_MS);
-      if (forRun !== connectRun) {
-        return false;
-      }
+    const pass = await requestRoomPass(session, startedAt + FACE_READY_WAIT_MS);
+    if (forRun !== connectRun) {
+      return false;
     }
 
     const { Room: LiveKitRoom, RoomEvent, Track } = await import("livekit-client");

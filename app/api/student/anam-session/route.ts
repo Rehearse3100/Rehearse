@@ -7,6 +7,9 @@
  * also send that persona's voiceDetectionOptions from CALL_TIMINGS in lib/call-config.ts
  * and maxSessionLengthSeconds (anamMaxSessionLengthSeconds: the backstop plus 60 s), so no
  * Anam session runs longer than that; every other session's personaConfig is unchanged.
+ * The student must hold a place in the waiting line for this attempt and stage (409
+ * otherwise; lib/server/call-places.ts), checked before anything is asked of Anam; the
+ * check also refreshes the place.
  * Errors from Supabase or Anam are
  * logged on the server; the browser gets only a generic message, never their text.
  */
@@ -14,7 +17,9 @@
 import { NextResponse } from "next/server";
 import { requireStudentApi } from "@/lib/api-auth";
 import { CALL_TIMINGS, anamMaxSessionLengthSeconds, type CallPersona } from "@/lib/call-config";
+import { CALL_PLACE_ENDED_MESSAGE } from "@/lib/call-place";
 import { TEMPO_SIMULATION_ID } from "@/lib/constants";
+import { keepCallPlace } from "@/lib/server/call-places";
 import {
   ANAM_CUSTOM_CLIENT_LLM_ID,
   getAnamAvatarId,
@@ -90,6 +95,11 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     if (attemptError || !attempt) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+
+    // No call without a place in the waiting line (the same statement refreshes the place).
+    if (!(await keepCallPlace({ studentId: auth.session.studentId, attemptId, stage }))) {
+      return NextResponse.json({ error: CALL_PLACE_ENDED_MESSAGE }, { status: 409 });
     }
 
     const { data: simulation, error: simulationError } = await supabase

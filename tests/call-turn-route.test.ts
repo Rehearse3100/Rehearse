@@ -4,8 +4,11 @@
  * only, on their own Tempo attempt, and only for the stage the attempt is on (not one
  * already completed; the local test bypass skips that check); the body is the call brain's
  * turn plus attemptId; the response is { reply, endCall?: true, label? }; no error carries
- * OpenAI's or Supabase's text. Sign-in, the database and OpenAI are mocked (as in
- * tests/chat-route.test.ts); nothing leaves the machine.
+ * OpenAI's or Supabase's text. Without a place in the waiting line for live calls a turn is
+ * 409 and the brain never runs; the check, which also refreshes the place (every turn is a
+ * heartbeat), is made once per turn and alongside the attempt lookup, so it adds no wait.
+ * Sign-in, the database, the waiting line (lib/server/call-places.ts) and OpenAI are mocked
+ * (as in tests/chat-route.test.ts); nothing leaves the machine.
  */
 
 import { NextResponse } from "next/server";
@@ -21,12 +24,18 @@ const state = vi.hoisted(() => ({
   attemptError: null as Record<string, unknown> | null,
   stageScore: null as Record<string, unknown> | null,
   stageScoreError: null as Record<string, unknown> | null,
+  /** When set, the attempt lookup answers only once this resolves. */
+  attemptGate: null as Promise<void> | null,
+  /** The waiting line's check (true: the student holds a place for the attempt and stage). */
+  keepPlace: vi.fn(),
   isLookupThrowing: false,
   label: "normal" as string | Error,
   reply: "Sure, go ahead." as string | Error,
 }));
 
 vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
+
+vi.mock("@/lib/server/call-places", () => ({ keepCallPlace: state.keepPlace }));
 
 vi.mock("openai", () => ({
   default: class {
@@ -49,12 +58,16 @@ vi.mock("@/lib/supabase/server", () => ({
             query.eqs.push([column, value]);
             return builder;
           },
-          maybeSingle: async () =>
-            table === "attempts"
+          maybeSingle: async () => {
+            if (table === "attempts" && state.attemptGate) {
+              await state.attemptGate;
+            }
+            return table === "attempts"
               ? { data: state.attempt, error: state.attemptError }
               : table === "stage_scores"
                 ? { data: state.stageScore, error: state.stageScoreError }
-                : { data: null, error: null },
+                : { data: null, error: null };
+          },
         };
         return builder;
       },
@@ -98,6 +111,9 @@ beforeEach(() => {
   state.attemptError = null;
   state.stageScore = null;
   state.stageScoreError = null;
+  state.attemptGate = null;
+  state.keepPlace.mockReset();
+  state.keepPlace.mockResolvedValue(true);
   state.isLookupThrowing = false;
   state.label = "normal";
   state.reply = "Sure, go ahead.";
@@ -282,5 +298,69 @@ describe("POST /api/student/call-turn", () => {
     const thrownBody = await thrown.text();
     expect(JSON.parse(thrownBody)).toEqual({ error: "Could not generate a reply." });
     expect(thrownBody).not.toContain("secret");
+  });
+});
+
+describe("POST /api/student/call-turn: the place in the waiting line", () => {
+  it("409 without a place: the brain never runs and no stage check is made", async () => {
+    state.keepPlace.mockResolvedValue(false);
+    const res = await callTurn();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "Your place in the call line has ended. Please join again." });
+    expect(state.create).not.toHaveBeenCalled();
+    expect(state.queries).toEqual([{ table: "attempts", eqs: [["id", "attempt-1"], ["student_id", "student-1"]] }]);
+  });
+
+  it.each([
+    ["tempo_discovery", "discovery"],
+    ["tempo_objections", "objections"],
+  ])("a %s turn checks (and so refreshes) the %s place once, for the student and the attempt", async (persona, stage) => {
+    state.attempt = { id: "attempt-1", simulation_id: TEMPO_SIMULATION_ID, status: "in_progress", current_stage: stage };
+    const res = await callTurn({ attemptId: " attempt-1 ", persona });
+    expect(res.status).toBe(200);
+    expect(state.keepPlace.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage }]]);
+  });
+
+  it("the check runs alongside the attempt lookup, not after it: a turn waits for no second round trip", async () => {
+    let openGate: () => void = () => undefined;
+    state.attemptGate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    const pending = callTurn();
+    for (let i = 0; i < 20; i += 1) {
+      await Promise.resolve();
+    }
+    // The attempt lookup has not answered yet, and the place has already been asked for.
+    expect(state.queries).toEqual([{ table: "attempts", eqs: [["id", "attempt-1"], ["student_id", "student-1"]] }]);
+    expect(state.keepPlace).toHaveBeenCalledTimes(1);
+    expect(state.create).not.toHaveBeenCalled();
+
+    openGate();
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect(state.keepPlace).toHaveBeenCalledTimes(1);
+  });
+
+  it("someone else's attempt is still 404, whatever the place check says", async () => {
+    state.attempt = null;
+    state.keepPlace.mockResolvedValue(false);
+    const res = await callTurn();
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Attempt not found." });
+  });
+
+  it("the local test bypass skips the stage check, not the place check", async () => {
+    vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
+    state.keepPlace.mockResolvedValue(false);
+    const res = await callTurn({ persona: "tempo_objections" });
+    expect(res.status).toBe(409);
+    expect(state.create).not.toHaveBeenCalled();
+  });
+
+  it("signed out, or a bad body: the place is never asked for", async () => {
+    state.auth.mockResolvedValueOnce(signedOut());
+    expect((await callTurn()).status).toBe(401);
+    expect((await POST(request({ persona: "tempo_discovery", newMessage: "Hi" }))).status).toBe(400);
+    expect(state.keepPlace).not.toHaveBeenCalled();
   });
 });

@@ -4,7 +4,7 @@
  * library is mocked), fake streams and a mocked session route:
  * - getting ready: the room pass asked for the call's session, the room joined with it,
  *   ready once the avatar's video is on the page; a warming avatar tried again; giving up
- *   after the wait; the lobby's wake-up and its pass;
+ *   after the wait;
  * - the sink: one stream per speech to the avatar on "lk.audio_stream" with its
  *   attributes and 16-bit little-endian sound, released at most a second ahead; `started`
  *   from the avatar's call or from its measured sound; `finished` from the avatar's call
@@ -23,8 +23,6 @@ import {
   FACE_READY_WAIT_MS,
   FACE_SAMPLE_RATE,
   FINISH_MARGIN_MS,
-  wakeAtmeeFace,
-  WAKE_PASS_FRESH_MS,
 } from "@/lib/call-io-atmee";
 
 // ── A fake room (the LiveKit browser library, mocked) ───
@@ -190,7 +188,7 @@ type Built = {
 
 let attemptCount = 0;
 
-/** A face for a new attempt (the lobby's passes are kept per attempt), with the video face on the page. */
+/** A face for a new attempt, with the video face on the page. */
 function build(): Built {
   attemptCount += 1;
   const session: CallIOSession = { attemptId: `attempt-${attemptCount}`, stage: "discovery" };
@@ -456,59 +454,6 @@ describe("getting ready", () => {
     await advance(FACE_READY_WAIT_MS);
     expect(isReady.value).toBe(false);
     expect(rooms()).toHaveLength(0);
-  });
-});
-
-// ── Waking the avatar in the lobby ───
-
-describe("waking the avatar in the lobby", () => {
-  it("the lobby's pass is the one the call joins with, while it is fresh", async () => {
-    const built = build();
-    wakeAtmeeFace(built.session);
-    wakeAtmeeFace(built.session);
-    await settle();
-    expect(sent("POST")).toHaveLength(1);
-
-    await advance(WAKE_PASS_FRESH_MS);
-    const { room } = await ready(built);
-    expect(sent("POST")).toHaveLength(1);
-    expect(room.connectedWith?.token).toBe("room-token-1");
-  });
-
-  it("a pass older than that is not used: its room may be gone, so a new one is asked for", async () => {
-    const built = build();
-    wakeAtmeeFace(built.session);
-    await settle();
-    await advance(WAKE_PASS_FRESH_MS + 1);
-    const { room } = await ready(built);
-    expect(sent("POST")).toHaveLength(2);
-    expect(room.connectedWith?.token).toBe("room-token-2");
-  });
-
-  it("a wake-up still warming at Join is the one waited for: no second request beside it", async () => {
-    const built = build();
-    routeAnswers.push(warming(5), warming(5));
-    wakeAtmeeFace(built.session);
-    await settle();
-    const isReady = watch(built.face.waitUntilReady());
-    await settle();
-    expect(sent("POST")).toHaveLength(1);
-
-    await advance(10_000);
-    expect(sent("POST")).toHaveLength(3);
-    avatarJoins(await joined(1));
-    await settle();
-    expect(isReady.value).toBe(true);
-    expect(rooms()).toHaveLength(1);
-  });
-
-  it("a wake-up that failed is forgotten: Join asks afresh", async () => {
-    const built = build();
-    routeAnswers.push({ status: 502, body: { error: "Could not start the avatar." } });
-    wakeAtmeeFace(built.session);
-    await settle();
-    await ready(built);
-    expect(sent("POST")).toHaveLength(2);
   });
 });
 

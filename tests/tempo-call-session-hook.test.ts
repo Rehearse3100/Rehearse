@@ -6,7 +6,9 @@
  * microphone stream, no track stopped, so the lobby's echo-cancelled mic stays the input)
  * and ends the call once, stopping the lobby's tracks (End pressed during the persona's
  * ending keeps that ending's reason). Unmounted before the call ended, it ends the voice
- * session and stops the tracks (not on strict mode's test unmount and remount). React's
+ * session and stops the tracks (not on strict mode's test unmount and remount). When the
+ * student's place in the waiting line is gone (isPlaceLost) a live call ends once as a lost
+ * connection does, and a call that is not up yet reports the error instead. React's
  * hooks are a small synchronous stand-in (effects re-run when their deps change); the
  * voice hook and the audio context are mocked. Nothing leaves the machine.
  */
@@ -257,5 +259,55 @@ describe("useTempoCallSession", () => {
     expect(voiceHook.voice?.endCall).not.toHaveBeenCalled();
     expect(audioTrack.stop).not.toHaveBeenCalled();
     expect(voiceHook.voice?.startCall).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useTempoCallSession: the place in the waiting line is gone (isPlaceLost)", () => {
+  it("a live call ends once, as a lost connection does: the tracks stop and the call is saved", async () => {
+    await connect();
+    expect(options.onEnded).not.toHaveBeenCalled();
+
+    options.isPlaceLost = true;
+    render();
+    expect(voiceHook.voice?.endCall).toHaveBeenCalledTimes(1);
+    expect(audioTrack.stop).toHaveBeenCalledTimes(1);
+    expect(options.onEnded).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(options.onEnded).mock.calls[0]?.[0]).toBe("Persona: Hi, this is Dana.\nStudent: Thanks for the time.");
+    expect(vi.mocked(options.onEnded).mock.calls[0]?.[3]).toBe("connection_lost");
+    expect(options.onError).not.toHaveBeenCalled();
+
+    // Still lost on later renders, and the end-call button afterwards: nothing more.
+    render().shell.onEndCall();
+    render();
+    expect(options.onEnded).toHaveBeenCalledTimes(1);
+    expect(voiceHook.voice?.endCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("while the persona's ending is under way, the call keeps that ending's reason", async () => {
+    await connect();
+    vi.mocked(voiceHook.voice?.getPendingEndReason as () => string | null).mockReturnValue("goodbye");
+    options.isPlaceLost = true;
+    render();
+    expect(options.onEnded).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(options.onEnded).mock.calls[0]?.[3]).toBe("goodbye");
+  });
+
+  it("before the call is up: the student is told once, and nothing is saved as a call", async () => {
+    options.isPlaceLost = true;
+    render();
+    expect(options.onError).toHaveBeenCalledTimes(1);
+    expect(options.onError).toHaveBeenCalledWith("Your place in the call line has ended. Please join again.");
+    expect(options.onEnded).not.toHaveBeenCalled();
+    render();
+    expect(options.onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("not lost: the call runs as it always did", async () => {
+    options.isPlaceLost = false;
+    await connect();
+    render();
+    expect(options.onEnded).not.toHaveBeenCalled();
+    expect(options.onError).not.toHaveBeenCalled();
+    expect(voiceHook.voice?.endCall).not.toHaveBeenCalled();
   });
 });

@@ -7,6 +7,9 @@
  * and the call's end, once (the brain's endReason through onCallEnd, the voice hook's own
  * "backstop" or "connection_lost" the same way, or "student" from the end-call button;
  * pressed while the persona's ending is under way, the button keeps that ending's reason).
+ * When the student's place in the waiting line is gone (isPlaceLost, hooks/useCallPlace.ts)
+ * a live call ends the same way, once, as "connection_lost"; before the call is up, the
+ * student is told through onError instead.
  * Every end goes to onEnded, which saves the call. Unmounted before the call ended, it ends the voice session and
  * stops the microphone and camera tracks. Returns what TempoCallSessionShell renders; each session adds
  * its persona's name, role, connecting line and the Avatar, and its own extras (the
@@ -28,6 +31,7 @@ import { formatClock } from "@/lib/call-clock";
 import type { CallPersona, CallSessionEndReason } from "@/lib/call-config";
 import type { CallIOProvider } from "@/lib/call-io-provider";
 import { hasLiveVideoTrack, waitForAvatarReady } from "@/lib/call-media";
+import { CALL_PLACE_ENDED_MESSAGE } from "@/lib/call-place";
 import type { AnamSessionStage } from "@/lib/tempo-anam-config";
 import { parseCallTranscript, type CallTranscriptEntry } from "@/lib/tempo-call-transcript";
 import type { AvatarRef } from "@/types";
@@ -48,6 +52,8 @@ export type TempoCallSessionOptions<PersonaRole extends string> = {
   attemptId: string;
   /** Which call I/O runs (the server page's choice, testers only); the live call's own when absent. */
   callIOProvider?: CallIOProvider;
+  /** The student's place in the waiting line is gone: the call ends, once, as a lost connection does. */
+  isPlaceLost?: boolean;
   /** The microphone stream from the lobby (the call's input for the whole call). */
   audioStream: MediaStream;
   videoStream: MediaStream | null;
@@ -87,6 +93,7 @@ export function useTempoCallSession<PersonaRole extends string>({
   connectErrorMessage,
   attemptId,
   callIOProvider,
+  isPlaceLost = false,
   audioStream,
   videoStream,
   onActive,
@@ -302,6 +309,22 @@ export function useTempoCallSession<PersonaRole extends string>({
   const handleEndCallButton = useCallback((): void => {
     handleEndCall(voiceRef.current.getPendingEndReason() ?? "student");
   }, [handleEndCall]);
+
+  // The place in the waiting line is gone, handled once: a live call ends as a lost
+  // connection does (an ending under way keeps its own reason); before the call is up,
+  // the student is told and goes back to the lobby.
+  const isPlaceLostHandledRef = useRef(false);
+  useEffect(() => {
+    if (!isPlaceLost || isPlaceLostHandledRef.current) {
+      return;
+    }
+    isPlaceLostHandledRef.current = true;
+    if (connected) {
+      handleEndCallRef.current(voiceRef.current.getPendingEndReason() ?? "connection_lost");
+    } else {
+      callbacksRef.current.onError(CALL_PLACE_ENDED_MESSAGE);
+    }
+  }, [isPlaceLost, connected]);
 
   // Unmounted before the call ended (the student navigated away): nothing is left running.
   // React's strict mode (development) runs this cleanup once right after mounting and then

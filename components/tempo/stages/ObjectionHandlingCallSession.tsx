@@ -34,6 +34,8 @@ type ObjectionHandlingCallSessionProps = {
   attemptId: string;
   /** Which call I/O runs (the server page's choice, testers only); the live call's own when absent. */
   callIOProvider?: CallIOProvider;
+  /** The student's place in the waiting line is gone: the call ends as a lost connection does. */
+  isPlaceLost?: boolean;
   audioStream: MediaStream;
   videoStream: MediaStream | null;
   onActive: () => void;
@@ -56,6 +58,7 @@ type ObjectionHandlingCallSessionProps = {
 export function ObjectionHandlingCallSession({
   attemptId,
   callIOProvider,
+  isPlaceLost,
   audioStream,
   videoStream,
   onActive,
@@ -93,6 +96,7 @@ export function ObjectionHandlingCallSession({
     connectErrorMessage: "Could not connect to Dr. Kim. Reload and try again.",
     attemptId,
     callIOProvider,
+    isPlaceLost,
     audioStream,
     videoStream,
     onActive,

@@ -2,7 +2,9 @@
  * call-face-session/route.ts
  * The Atmee avatar session behind the separate call I/O's face (lib/call-io-atmee.ts).
  * Both methods run the shared checks first (lib/server/call-io-access.ts: a signed-in
- * student, the test bypass flag, their own Tempo attempt, a call stage).
+ * student, the test bypass flag, their own Tempo attempt, a call stage). POST also needs
+ * the student's place in the waiting line (409 without one); DELETE does not, so a
+ * session can always be ended.
  *
  * POST { attemptId, stage } — starts an avatar-only session in a room Atmee hosts, with
  * the server-only key (lib/server/call-face-config.ts) and that stage's avatar, which is
@@ -127,8 +129,8 @@ export async function POST(request: Request): Promise<NextResponse> {
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 500 });
     }
 
-    // One session per browser, attempt and stage: an earlier one (a reload, the lobby's
-    // wake-up) is ended before the next starts. If that fails, Atmee's own rules still end it.
+    // One session per browser, attempt and stage: an earlier one (a reload) is ended
+    // before the next starts. If that fails, Atmee's own rules still end it.
     const previous = readSessionCookie(request, attemptId, stage);
     if (previous) {
       await endAtmeeSession(apiKey, previous).catch((error: unknown): void => {
@@ -193,7 +195,8 @@ export async function POST(request: Request): Promise<NextResponse> {
  */
 export async function DELETE(request: Request): Promise<NextResponse> {
   try {
-    const access = await checkCallIOAccess(request);
+    // No place needed: a session must still be ended after the call's place is gone.
+    const access = await checkCallIOAccess(request, { withoutPlace: true });
     if (!access.ok) {
       return access.response;
     }

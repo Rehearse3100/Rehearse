@@ -11,7 +11,10 @@
  * bad body, 404 when the attempt isn't the student's or isn't Tempo, 403 when the
  * persona's stage isn't the one the attempt is on (attempts.current_stage, which
  * complete-stage advances), the attempt is completed, or the stage already has its saved
- * score (stage_scores), 500 otherwise. The local test bypass (TEMPO_TEST_BYPASS_GATES,
+ * score (stage_scores), 409 when the student holds no place in the waiting line for this
+ * call (lib/server/call-places.ts: the check runs alongside the attempt lookup, so it adds
+ * no wait to a turn, and it refreshes the place, so every turn is a heartbeat), 500
+ * otherwise. The local test bypass (TEMPO_TEST_BYPASS_GATES,
  * whose ?teststage= jumps open any stage) skips the stage check. No error ever carries
  * OpenAI's or Supabase's text; the brain turns a failed model call into a fallback line.
  */
@@ -20,8 +23,10 @@ import { NextResponse } from "next/server";
 import OpenAI from "openai";
 import { requireStudentApi } from "@/lib/api-auth";
 import type { CallPersona, CallTurnErrorResponse, CallTurnResponse } from "@/lib/call-config";
+import { CALL_PLACE_ENDED_MESSAGE } from "@/lib/call-place";
 import { ATTEMPT_STATUS, TEMPO_SIMULATION_ID } from "@/lib/constants";
 import { parseCallTurn, runCallTurn } from "@/lib/server/call-brain";
+import { keepCallPlace } from "@/lib/server/call-places";
 import { createServiceClient } from "@/lib/supabase/server";
 import { isGateBypassEnabled } from "@/lib/tempo-test-bypass";
 import type { SimulationStage } from "@/types";
@@ -70,17 +75,29 @@ export async function POST(request: Request): Promise<NextResponse> {
     }
 
     const supabase = createServiceClient();
-    const { data: attempt, error: attemptError } = await supabase
-      .from("attempts")
-      .select("id, simulation_id, status, current_stage")
-      .eq("id", attemptId)
-      .eq("student_id", auth.session.studentId)
-      .maybeSingle();
+    // The place check (which also refreshes the place) runs alongside the attempt lookup.
+    const [{ data: attempt, error: attemptError }, hasPlace] = await Promise.all([
+      supabase
+        .from("attempts")
+        .select("id, simulation_id, status, current_stage")
+        .eq("id", attemptId)
+        .eq("student_id", auth.session.studentId)
+        .maybeSingle(),
+      keepCallPlace({
+        studentId: auth.session.studentId,
+        attemptId,
+        stage: PERSONA_STAGES[parsed.turn.persona],
+      }),
+    ]);
     if (attemptError) {
       console.error("[call-turn] attempt lookup failed:", attemptError);
     }
     if (attemptError || !attempt || attempt.simulation_id !== TEMPO_SIMULATION_ID) {
       return NextResponse.json({ error: "Attempt not found." }, { status: 404 });
+    }
+    // No turn without a place in the waiting line.
+    if (!hasPlace) {
+      return NextResponse.json({ error: CALL_PLACE_ENDED_MESSAGE }, { status: 409 });
     }
 
     // The call must be the stage the attempt is on, and that stage not already completed.

@@ -9,8 +9,11 @@
  * session id goes into a cookie the page cannot read, and an earlier session that cookie
  * names is ended first. A warming avatar is answered as 503 with the seconds to wait.
  * DELETE ends the cookie's session at Atmee. No key, avatar id or session id is ever in a
- * response body, and Atmee's errors are answered with a generic message. Sign-in, the
- * database and Atmee (fetch) are mocked; nothing leaves the machine.
+ * response body, and Atmee's errors are answered with a generic message. POST needs the
+ * student's place in the waiting line for live calls (409 without one, Atmee not asked;
+ * the check also refreshes the place); DELETE never asks for it, so a session can always
+ * be ended. Sign-in, the database, the waiting line (lib/server/call-places.ts) and Atmee
+ * (fetch) are mocked; nothing leaves the machine.
  */
 
 import { NextResponse } from "next/server";
@@ -27,9 +30,13 @@ const state = vi.hoisted(() => ({
   auth: vi.fn(),
   attempt: null as Record<string, unknown> | null,
   queries: [] as Array<{ table: string; eqs: Array<[string, unknown]> }>,
+  /** The waiting line's check (true: the student holds a place for the attempt and stage). */
+  keepPlace: vi.fn(),
 }));
 
 vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
+
+vi.mock("@/lib/server/call-places", () => ({ keepCallPlace: state.keepPlace }));
 
 vi.mock("@/lib/supabase/server", () => ({
   createServiceClient: () => ({
@@ -116,6 +123,8 @@ beforeEach(() => {
   state.auth.mockResolvedValue({ ok: true, session: { studentId: "student-1" } });
   state.attempt = attemptRow(SIMULATION_IDS);
   state.queries = [];
+  state.keepPlace.mockReset();
+  state.keepPlace.mockResolvedValue(true);
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () => started());
   vi.stubGlobal("fetch", fetchMock);
@@ -163,6 +172,35 @@ describe.each(METHODS)("%s /api/student/call-face-session: the shared checks", (
     state.attempt = { id: "attempt-1", simulation_id: "another-simulation" };
     expect((await call({ cookie: sessionCookie(OLD_SESSION_ID) })).status).toBe(404);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// ── The place in the waiting line ───
+
+describe("the place in the waiting line", () => {
+  it("POST without a place: 409, Atmee is not asked (an earlier session is not ended either) and no cookie is set", async () => {
+    state.keepPlace.mockResolvedValue(false);
+    const res = await start({ cookie: sessionCookie(OLD_SESSION_ID) });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "Your place in the call line has ended. Please join again." });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("POST checks (and so refreshes) the place once, for the student, the attempt and the stage", async () => {
+    const res = await start({ body: { attemptId: " attempt-1 ", stage: "objections" } });
+    expect(res.status).toBe(200);
+    expect(state.keepPlace.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage: "objections" }]]);
+  });
+
+  it("DELETE never asks for the place: a session is still ended after the place is gone", async () => {
+    state.keepPlace.mockResolvedValue(false);
+    fetchMock.mockImplementationOnce(async () => new Response(JSON.stringify({ alreadyEnded: false }), { status: 200 }));
+    const res = await end({ cookie: sessionCookie(SESSION_ID) });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ended: true });
+    expect(atmeeCalls()[0]?.url).toBe(`${START_URL}/${SESSION_ID}/end`);
+    expect(state.keepPlace).not.toHaveBeenCalled();
   });
 });
 

@@ -114,8 +114,9 @@ whose own audio (in step with its lips) is what is heard. `callio=split` stays v
   starts the avatar session and returns only the room's address and token; `DELETE` ends it.
   The session id is kept in a cookie the page cannot read. The session's hard limit is the
   call's backstop plus a minute.
-- **The avatar is woken in the lobby.** A V2 avatar can take minutes to start after a quiet
-  period. If it has not arrived 90 seconds after Join, the call does not start and the
+- **The avatar is asked for once the student has a place in the call line** (see "The
+  waiting line" below), not before. A V2 avatar can take minutes to start after a quiet
+  period. If it has not arrived 90 seconds after that, the call does not start and the
   lobby shows "The avatar is still waking up. Wait a minute, then join again."
 - **Needs one more local variable** (name in `.env.example`, value in `.env.local` only):
   `ATMEE_API_KEY` (one key with the sessions scope, allowed every avatar the simulations
@@ -129,6 +130,34 @@ whose own audio (in step with its lips) is what is heard. `callio=split` stays v
 
 Design, what was confirmed in Atmee's and LiveKit's documentation, and what is still
 unproven: `docs/call-io-atmee-design.md`.
+
+## The waiting line (testing it with a limit of 1)
+
+Every live call needs a place in the waiting line (`docs/call-waiting-line-design.md`):
+Join asks `POST /api/student/call-place`, and the call starts when the answer is a place.
+This is the same with the bypass on and for every `callio` choice; the bypass does not
+skip it.
+
+- **A server running with the bypass on uses its own line, `test`.** The real site uses
+  `live`. They share the database and nothing else: a test call never takes a live place,
+  and a full live line never holds up a test. Each line has its own limit, a row in
+  `public.call_lines`.
+- **Set the test line's limit to 1** (in the Supabase SQL Editor):
+  `INSERT INTO public.call_lines (line, place_limit) VALUES ('test', 1) ON CONFLICT (line) DO UPDATE SET place_limit = EXCLUDED.place_limit;`
+  A line with no row lets nobody in: Join shows "We couldn't check the call line. Please
+  try again."
+- **Two students, two browsers** (one student holds one place, so two tabs of the same
+  student are not two calls). Both on `?teststage=discovery`.
+  1. Student A joins: the call starts.
+  2. Student B joins: "You're in line for your call … You're next."
+  3. A ends the call (or closes the tab): B's call starts by itself within about 5 seconds.
+     If A's tab is killed so that it cannot say goodbye, B gets in after about 75 seconds.
+  4. While A is in a call, open the same page as A in a second tab and join: "You already
+     have a call open".
+- **To see the line** (read only):
+  `SELECT line, count(*) FILTER (WHERE admitted_at IS NOT NULL) AS in_call, count(*) FILTER (WHERE admitted_at IS NULL) AS in_line FROM public.call_places GROUP BY line;`
+- **Skip Call (test)** takes no place.
+- The tester tool `/tester/ai-call` is outside the line: its sessions are not counted.
 
 ## Related
 

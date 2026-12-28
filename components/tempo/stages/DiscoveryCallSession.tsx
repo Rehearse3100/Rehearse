@@ -32,6 +32,8 @@ type DiscoveryCallSessionProps = {
   attemptId: string;
   /** Which call I/O runs (the server page's choice, testers only); the live call's own when absent. */
   callIOProvider?: CallIOProvider;
+  /** The student's place in the waiting line is gone: the call ends as a lost connection does. */
+  isPlaceLost?: boolean;
   audioStream: MediaStream;
   videoStream?: MediaStream | null;
   onActive: () => void;
@@ -52,6 +54,7 @@ type DiscoveryCallSessionProps = {
 export function DiscoveryCallSession({
   attemptId,
   callIOProvider,
+  isPlaceLost,
   audioStream,
   videoStream = null,
   onActive,
@@ -67,6 +70,7 @@ export function DiscoveryCallSession({
     connectErrorMessage: "Could not connect to Dana Reyes. Reload and try again.",
     attemptId,
     callIOProvider,
+    isPlaceLost,
     audioStream,
     videoStream,
     onActive,

@@ -9,8 +9,11 @@
  * the voice id or the model. The voice id comes from the attempt's own simulation
  * (simulations.call_voice_ids, loaded by the same query as the attempt); a simulation with
  * none for the stage is refused. A vendor's failure is logged on the server and answered
- * with a generic message. Sign-in, the database and both vendors (fetch) are mocked;
- * nothing leaves the machine.
+ * with a generic message. Without a place in the waiting line for live calls both are 409
+ * and no vendor is asked; the check, which also refreshes the place (every request is a
+ * heartbeat), is made once and alongside the attempt lookup. Sign-in, the database, the
+ * waiting line (lib/server/call-places.ts) and both vendors (fetch) are mocked; nothing
+ * leaves the machine.
  */
 
 import { NextResponse } from "next/server";
@@ -27,9 +30,15 @@ const state = vi.hoisted(() => ({
   attempt: null as Record<string, unknown> | null,
   attemptError: null as Record<string, unknown> | null,
   queries: [] as Array<{ table: string; columns: string; eqs: Array<[string, unknown]> }>,
+  /** When set, the attempt lookup answers only once this resolves. */
+  attemptGate: null as Promise<void> | null,
+  /** The waiting line's check (true: the student holds a place for the attempt and stage). */
+  keepPlace: vi.fn(),
 }));
 
 vi.mock("@/lib/api-auth", () => ({ requireStudentApi: state.auth }));
+
+vi.mock("@/lib/server/call-places", () => ({ keepCallPlace: state.keepPlace }));
 
 vi.mock("@/lib/supabase/server", () => ({
   createServiceClient: () => ({
@@ -45,7 +54,12 @@ vi.mock("@/lib/supabase/server", () => ({
           query.eqs.push([column, value]);
           return builder;
         },
-        maybeSingle: async () => ({ data: state.attempt, error: state.attemptError }),
+        maybeSingle: async () => {
+          if (state.attemptGate) {
+            await state.attemptGate;
+          }
+          return { data: state.attempt, error: state.attemptError };
+        },
       };
       return builder;
     },
@@ -112,6 +126,9 @@ beforeEach(() => {
   state.attempt = attemptRow(SIMULATION_IDS);
   state.attemptError = null;
   state.queries = [];
+  state.attemptGate = null;
+  state.keepPlace.mockReset();
+  state.keepPlace.mockResolvedValue(true);
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "true");
@@ -194,6 +211,59 @@ describe.each(ROUTES)("POST /api/student/%s: the shared checks", (_name, call) =
     expect(res.status).toBe(404);
     expect(JSON.stringify(await res.json())).not.toContain("relation");
     expect(errorLog).toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("409 without a place in the waiting line, and no vendor is asked", async () => {
+    state.keepPlace.mockResolvedValue(false);
+    const res = await call();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "Your place in the call line has ended. Please join again." });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("the place is checked (and so refreshed) once per request, for the student, the attempt and the stage", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ access_token: "jwt-1", expires_in: 30 }), { status: 200 }));
+    await call({ attemptId: " attempt-1 ", stage: "objections", text: "Hi." });
+    expect(state.keepPlace.mock.calls).toEqual([[{ studentId: "student-1", attemptId: "attempt-1", stage: "objections" }]]);
+  });
+
+  it("the check runs alongside the attempt lookup, not after it: the request waits for no second round trip", async () => {
+    let openGate: () => void = () => undefined;
+    state.attemptGate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ access_token: "jwt-1", expires_in: 30 }), { status: 200 }));
+    const pending = call();
+    for (let i = 0; i < 20; i += 1) {
+      await Promise.resolve();
+    }
+    // The attempt lookup has not answered yet, and the place has already been asked for.
+    expect(state.queries).toHaveLength(1);
+    expect(state.keepPlace).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    openGate();
+    await pending;
+    expect(state.keepPlace).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("someone else's attempt is still 404, whatever the place check says; signed out or the flag off never asks for the place", async () => {
+    state.attempt = null;
+    state.keepPlace.mockResolvedValue(false);
+    expect((await call()).status).toBe(404);
+
+    state.keepPlace.mockClear();
+    state.auth.mockResolvedValueOnce({
+      ok: false,
+      response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    });
+    expect((await call()).status).toBe(401);
+    vi.stubEnv("TEMPO_TEST_BYPASS_GATES", "false");
+    expect((await call()).status).toBe(404);
+    expect((await call("not json")).status).toBe(404);
+    expect(state.keepPlace).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

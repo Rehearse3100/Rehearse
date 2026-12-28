@@ -12,14 +12,13 @@
  *   is heard; the speakers' sink isn't built.
  * "split" and "split-face" are for testers only: the server page picks the provider
  * (lib/tempo-test-bypass.ts) and passes it down to the hook.
- * wakeCallIO lets a provider get ready while the student is still in the lobby.
  * Adding a provider: implement the contracts in a module of its own and add its id and its
  * builder here. Changing CALL_IO_PROVIDER changes the live call. The hook doesn't change.
  */
 
 import type { AudioSink, CallIO, CallIOHost, CallIOSession, FacePart } from "@/lib/call-io";
 import { createAnamCallIO } from "@/lib/call-io-anam";
-import { createAtmeeFace, wakeAtmeeFace } from "@/lib/call-io-atmee";
+import { createAtmeeFace } from "@/lib/call-io-atmee";
 import { composeCallIO } from "@/lib/call-io-compose";
 import { createDeepgramHearing } from "@/lib/call-io-deepgram";
 import { createElevenLabsVoice } from "@/lib/call-io-elevenlabs";
@@ -96,17 +95,4 @@ const CALL_IO_BUILDERS: Record<CallIOProvider, (host: CallIOHost) => CallIO> = {
  */
 export function createCallIO(host: CallIOHost, provider: CallIOProvider = CALL_IO_PROVIDER): CallIO {
   return CALL_IO_BUILDERS[provider](host);
-}
-
-/**
- * Lets a provider get ready before the call, while the student is in the lobby. Only
- * "split-face" has something to do: its avatar can take minutes to start after a quiet
- * period, so it is woken now. Safe to call again; nothing is billed for it.
- * @param provider - The provider the call will run on (none: the live call's, which needs nothing)
- * @param session - The student's attempt and the call stage
- */
-export function wakeCallIO(provider: CallIOProvider | undefined, session: CallIOSession): void {
-  if (provider === "split-face") {
-    wakeAtmeeFace(session);
-  }
 }
