@@ -154,7 +154,7 @@ const ROUTES: RouteCase[] = [
   {
     name: "POST crm-leads/[leadId]/select",
     action: "lead_select",
-    call: () => selectLeadRoute(post("/api/student/crm-leads/lead-1/select", {}), { params: { leadId: "lead-1" } }),
+    call: () => selectLeadRoute(post("/api/student/crm-leads/lead-1/select", {}), { params: Promise.resolve({ leadId: "lead-1" }) }),
   },
   {
     name: "POST simulation/restart",

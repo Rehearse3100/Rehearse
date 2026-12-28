@@ -137,8 +137,8 @@ describe("a URL id that doesn't match the attempt", () => {
     // The student's legacy attempt, with the Tempo id in the URL.
     await expect(
       SimulationCompletePage({
-        params: { id: TEMPO_SIMULATION_ID },
-        searchParams: { attempt: "attempt-legacy", classId: DEFAULT_CLASS_ID },
+        params: Promise.resolve({ id: TEMPO_SIMULATION_ID }),
+        searchParams: Promise.resolve({ attempt: "attempt-legacy", classId: DEFAULT_CLASS_ID }),
       })
     ).rejects.toThrow("REDIRECT:/student/dashboard");
     expect(state.attemptFilters).not.toContainEqual(["simulation_id", TEMPO_SIMULATION_ID]);
@@ -147,8 +147,8 @@ describe("a URL id that doesn't match the attempt", () => {
   it("the other way round too (Tempo attempt, legacy id in the URL)", async () => {
     await expect(
       SimulationCompletePage({
-        params: { id: LEGACY_SIMULATION_ID },
-        searchParams: { attempt: "attempt-tempo" },
+        params: Promise.resolve({ id: LEGACY_SIMULATION_ID }),
+        searchParams: Promise.resolve({ attempt: "attempt-tempo" }),
       })
     ).rejects.toThrow("REDIRECT:/student/dashboard");
     expect(state.attemptFilters).not.toContainEqual(["simulation_id", LEGACY_SIMULATION_ID]);
@@ -157,8 +157,8 @@ describe("a URL id that doesn't match the attempt", () => {
   it("someone else's attempt still goes back to the dashboard (unchanged)", async () => {
     await expect(
       SimulationCompletePage({
-        params: { id: TEMPO_SIMULATION_ID },
-        searchParams: { attempt: "other-tempo", classId: DEFAULT_CLASS_ID },
+        params: Promise.resolve({ id: TEMPO_SIMULATION_ID }),
+        searchParams: Promise.resolve({ attempt: "other-tempo", classId: DEFAULT_CLASS_ID }),
       })
     ).rejects.toThrow("REDIRECT:/student/dashboard");
   });
@@ -169,8 +169,8 @@ describe("a URL id that doesn't match the attempt", () => {
 describe("a URL id that matches the attempt", () => {
   it("Tempo: the leaderboard has only Tempo attempts", async () => {
     const page = await SimulationCompletePage({
-      params: { id: TEMPO_SIMULATION_ID },
-      searchParams: { attempt: "attempt-tempo", classId: DEFAULT_CLASS_ID },
+      params: Promise.resolve({ id: TEMPO_SIMULATION_ID }),
+      searchParams: Promise.resolve({ attempt: "attempt-tempo", classId: DEFAULT_CLASS_ID }),
     });
     const view = findElement<{ leaderboard: LeaderboardEntry[] }>(page, TempoSimulationResultsView);
     expect(view).not.toBeNull();
@@ -180,8 +180,8 @@ describe("a URL id that matches the attempt", () => {
 
   it("legacy: the leaderboard has only that simulation's attempts", async () => {
     const page = await SimulationCompletePage({
-      params: { id: LEGACY_SIMULATION_ID },
-      searchParams: { attempt: "attempt-legacy" },
+      params: Promise.resolve({ id: LEGACY_SIMULATION_ID }),
+      searchParams: Promise.resolve({ attempt: "attempt-legacy" }),
     });
     const board = findElement<{ entries: LeaderboardEntry[] }>(page, StudentLeaderboard);
     expect(board).not.toBeNull();

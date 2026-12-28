@@ -57,8 +57,12 @@ describe("AchievementProgress", () => {
     const html = renderCard(GRADED_ROWS);
     expect(html).toContain("Achievements");
     expect(html).not.toContain("Grading badges");
-    // Hash recorded from the unmodified component before this change.
-    expect(sha256(html)).toBe("e4219584284aa4a427dcadec0134819415610cda2d60cd4fd3faf814de735c1a");
+    // Hash recorded from the unmodified component before this change. It was recorded under
+    // React 18, which wrote a generated id (useId: the tooltips' ids) as ":R66:". React 19
+    // writes "_R_66_". The ids are put back in the old form first, so the hash still proves
+    // that nothing else in the markup has changed.
+    const withReact18Ids = html.replace(/id="_R_([0-9a-zA-Z]+)_"/g, 'id=":R$1:"');
+    expect(sha256(withReact18Ids)).toBe("e4219584284aa4a427dcadec0134819415610cda2d60cd4fd3faf814de735c1a");
   });
 
   it("renders rows with badges_status 'done' exactly like rows without it", () => {

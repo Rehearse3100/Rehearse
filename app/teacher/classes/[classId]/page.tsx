@@ -19,10 +19,11 @@ type SimulationStats = {
   avgPercent: number | null;
 };
 
-type PageProps = { params: { classId: string } };
+type PageProps = { params: Promise<{ classId: string }> };
 
-export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
-  const supabase = createClient();
+export async function generateMetadata(props: PageProps): Promise<Metadata> {
+  const params = await props.params;
+  const supabase = await createClient();
   const { data } = await supabase.from("classes").select("name").eq("id", params.classId).single();
   const name = data?.name ?? "Class";
   return { title: `${name} — Rehearse` };
@@ -39,12 +40,11 @@ type StudentClassRow = {
 /**
  * Class management page for professors.
  */
-export default async function ClassManagementPage({
-  params,
-}: PageProps): Promise<React.ReactElement> {
+export default async function ClassManagementPage(props: PageProps): Promise<React.ReactElement> {
+  const params = await props.params;
   const profile = await requireRole("teacher");
   const appearanceStatus = await getClassAppearanceStatus();
-  const supabase = createClient();
+  const supabase = await createClient();
 
   const { data: classRow } = await supabase
     .from("classes")

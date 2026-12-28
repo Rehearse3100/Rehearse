@@ -255,7 +255,7 @@ export function ResultTable({
 // ── Compare table (Stitch component 4) ───
 
 /** True while the element is wider inside than it shows (measured after render; false before). */
-function useHorizontalOverflow(ref: React.RefObject<HTMLElement>): boolean {
+function useHorizontalOverflow(ref: React.RefObject<HTMLElement | null>): boolean {
   const [isOverflowing, setIsOverflowing] = useState(false);
   useEffect(() => {
     const element = ref.current;

@@ -15,15 +15,14 @@ export const metadata: Metadata = {
 };
 
 type PageProps = {
-  searchParams: { code?: string };
+  searchParams: Promise<{ code?: string }>;
 };
 
 /**
  * Student registration URL — redirects if a student session already exists.
  */
-export default async function StudentRegisterPage({
-  searchParams,
-}: PageProps): Promise<React.ReactElement> {
+export default async function StudentRegisterPage(props: PageProps): Promise<React.ReactElement> {
+  const searchParams = await props.searchParams;
   const session = await getStudentSession();
   if (session) {
     redirect("/student/dashboard");

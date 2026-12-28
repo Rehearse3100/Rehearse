@@ -20,7 +20,7 @@ type StudentAuthResult =
  * Requires a logged-in professor (teacher role) for API routes.
  */
 export async function requireProfessorApi(): Promise<ProfessorAuthResult> {
-  const supabase = createClient();
+  const supabase = await createClient();
   const {
     data: { user },
   } = await supabase.auth.getUser();

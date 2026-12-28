@@ -21,7 +21,7 @@ export { verifyStudentSessionToken } from "@/lib/student-session-crypto";
 export async function createStudentSession(data: StudentSession): Promise<void> {
   const token = await signStudentSessionToken(data);
 
-  cookies().set(STUDENT_SESSION_COOKIE, token, {
+  (await cookies()).set(STUDENT_SESSION_COOKIE, token, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
@@ -34,7 +34,7 @@ export async function createStudentSession(data: StudentSession): Promise<void> 
  * Reads and verifies the student session cookie, or null if absent/invalid.
  */
 export async function getStudentSession(): Promise<StudentSession | null> {
-  const cookie = cookies().get(STUDENT_SESSION_COOKIE);
+  const cookie = (await cookies()).get(STUDENT_SESSION_COOKIE);
   if (!cookie) {
     return null;
   }
@@ -45,5 +45,5 @@ export async function getStudentSession(): Promise<StudentSession | null> {
  * Clears the student session cookie.
  */
 export async function clearStudentSession(): Promise<void> {
-  cookies().delete(STUDENT_SESSION_COOKIE);
+  (await cookies()).delete(STUDENT_SESSION_COOKIE);
 }

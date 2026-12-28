@@ -44,13 +44,13 @@ export const metadata: Metadata = {
 };
 
 type PageProps = {
-  params: { id: string };
-  searchParams: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{
     attempt?: string;
     classId?: string;
     testresults?: string;
     testbadges?: string;
-  };
+  }>;
 };
 
 const TEST_OUTCOMES = new Set<TempoTestResultsOutcome>([
@@ -62,10 +62,9 @@ const TEST_OUTCOMES = new Set<TempoTestResultsOutcome>([
 /**
  * Results summary after all stages complete.
  */
-export default async function SimulationCompletePage({
-  params,
-  searchParams,
-}: PageProps): Promise<React.ReactElement> {
+export default async function SimulationCompletePage(props: PageProps): Promise<React.ReactElement> {
+  const params = await props.params;
+  const searchParams = await props.searchParams;
   const session = await getStudentSession();
   if (!session) {
     redirect("/student-login");

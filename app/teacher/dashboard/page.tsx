@@ -24,7 +24,7 @@ type SimulationStats = {
  */
 export default async function TeacherDashboardPage(): Promise<React.ReactElement> {
   const profile = await requireRole("teacher");
-  const supabase = createClient();
+  const supabase = await createClient();
 
   const { data: simulations } = await supabase
     .from("simulations")

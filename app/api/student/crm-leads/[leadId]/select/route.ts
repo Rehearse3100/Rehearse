@@ -25,7 +25,7 @@ import {
 } from "@/lib/tempo-lead-conversion";
 
 type RouteContext = {
-  params: { leadId: string };
+  params: Promise<{ leadId: string }>;
 };
 
 /** The scoring outcome of one selection try. */
@@ -87,7 +87,7 @@ export async function POST(
   }
 
   try {
-    const leadId = context.params.leadId?.trim();
+    const leadId = (await context.params).leadId?.trim();
     if (!leadId) {
       return NextResponse.json({ error: "Missing leadId." }, { status: 400 });
     }

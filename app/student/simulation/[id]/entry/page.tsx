@@ -28,8 +28,8 @@ import type { SimulationStage } from "@/types";
 export const dynamic = "force-dynamic";
 
 type PageProps = {
-  params: { id: string };
-  searchParams: { classId?: string; new?: string };
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ classId?: string; new?: string }>;
 };
 
 const IN_PROGRESS_STAGES: SimulationStage[] = [
@@ -47,10 +47,9 @@ export const metadata: Metadata = {
 /**
  * Loads Tempo entry data and renders the appropriate briefing layout.
  */
-export default async function TempoSimulationEntryPage({
-  params,
-  searchParams,
-}: PageProps): Promise<React.ReactElement> {
+export default async function TempoSimulationEntryPage(props: PageProps): Promise<React.ReactElement> {
+  const params = await props.params;
+  const searchParams = await props.searchParams;
   const session = await getStudentSession();
   if (!session) {
     redirect("/student-login");

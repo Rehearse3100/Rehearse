@@ -15,7 +15,7 @@ import { requireRole } from "@/lib/auth-helpers";
  */
 export default async function TeacherSettingsPage(): Promise<React.ReactElement> {
   const profile = await requireRole("teacher");
-  const supabase = createClient();
+  const supabase = await createClient();
   const { data: authData } = await supabase.auth.getUser();
   const email = authData.user?.email ?? "—";
 

@@ -135,7 +135,7 @@ export type CallIO = {
 /** What the voice hook hands the call I/O it builds. */
 export type CallIOHost = {
   /** The mounted face component's handle; null while it isn't on the page. */
-  surface: RefObject<AvatarRef>;
+  surface: RefObject<AvatarRef | null>;
   /** True while the call is active. What is heard at any other time is dropped and not kept. */
   isActive: () => boolean;
 };

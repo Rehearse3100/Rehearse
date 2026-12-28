@@ -12,10 +12,11 @@ import { createClient } from "@/lib/supabase/server";
 import { requireRole } from "@/lib/auth-helpers";
 import type { StageScore } from "@/types";
 
-type PageProps = { params: { id: string } };
+type PageProps = { params: Promise<{ id: string }> };
 
-export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
-  const supabase = createClient();
+export async function generateMetadata(props: PageProps): Promise<Metadata> {
+  const params = await props.params;
+  const supabase = await createClient();
   const { data } = await supabase.from("simulations").select("title").eq("id", params.id).single();
   const title = data?.title ?? "Simulation";
   return { title: `Results: ${title} — Rehearse` };
@@ -24,11 +25,10 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 /**
  * Teacher view of student attempts and leaderboard.
  */
-export default async function TeacherResultsPage({
-  params,
-}: PageProps): Promise<React.ReactElement> {
+export default async function TeacherResultsPage(props: PageProps): Promise<React.ReactElement> {
+  const params = await props.params;
   const profile = await requireRole("teacher");
-  const supabase = createClient();
+  const supabase = await createClient();
 
   const { data: simulation } = await supabase
     .from("simulations")

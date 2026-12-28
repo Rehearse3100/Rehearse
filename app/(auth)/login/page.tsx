@@ -18,7 +18,7 @@ export const metadata: Metadata = {
 };
 
 type PageProps = {
-  searchParams: { role?: string; redirect?: string };
+  searchParams: Promise<{ role?: string; redirect?: string }>;
 };
 
 /**
@@ -32,9 +32,8 @@ function resolveInitialRole(roleParam: string | undefined): LoginRole {
 /**
  * Login page — redirects already-authenticated users; otherwise shows unified form.
  */
-export default async function LoginPage({
-  searchParams,
-}: PageProps): Promise<React.ReactElement> {
+export default async function LoginPage(props: PageProps): Promise<React.ReactElement> {
+  const searchParams = await props.searchParams;
   const studentSession = await getStudentSession();
   if (studentSession) {
     redirect("/student/dashboard");
@@ -43,7 +42,7 @@ export default async function LoginPage({
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (url && key) {
-    const supabase = createClient();
+    const supabase = await createClient();
     const {
       data: { session },
     } = await supabase.auth.getSession();

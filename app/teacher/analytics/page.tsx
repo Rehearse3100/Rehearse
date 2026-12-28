@@ -18,7 +18,7 @@ export const metadata: Metadata = { title: "Analytics — Rehearse" };
  */
 export default async function TeacherAnalyticsPage(): Promise<React.ReactElement> {
   const profile = await requireRole("teacher");
-  const supabase = createClient();
+  const supabase = await createClient();
 
   const { data: classes } = await supabase
     .from("classes")

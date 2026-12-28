@@ -33,7 +33,7 @@ import { AiCallTester } from "./AiCallTester";
 export const dynamic = "force-dynamic";
 
 type AiCallTesterPageProps = {
-  searchParams: Record<string, string | string[] | undefined>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
 
 /** The first value of a query param, trimmed ("" when it's missing). */
@@ -46,11 +46,12 @@ function firstParam(value: string | string[] | undefined): string {
  * /tester/ai-call?simulationId=…&classId=… — both optional (only for the "open the
  * simulation" link). Tester mode off → notFound().
  */
-export default function AiCallTesterPage({ searchParams }: AiCallTesterPageProps): React.ReactElement {
+export default async function AiCallTesterPage(props: AiCallTesterPageProps): Promise<React.ReactElement> {
   // Same check as lib/tempo-test-bypass.ts isGateBypassEnabled(): only the exact string "true" turns it on.
   if (process.env.TEMPO_TEST_BYPASS_GATES !== "true") {
     notFound();
   }
+  const searchParams = await props.searchParams;
 
   return (
     <AiCallTester

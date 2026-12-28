@@ -376,7 +376,7 @@ beforeEach(() => {
 
 describe("target selection: the first try's outcome and mark", () => {
   const select = (): Promise<Response> =>
-    selectLead(new Request("http://localhost/api/student/crm-leads/lead-1/select", { method: "POST" }), { params: { leadId: "lead-1" } });
+    selectLead(new Request("http://localhost/api/student/crm-leads/lead-1/select", { method: "POST" }), { params: Promise.resolve({ leadId: "lead-1" }) });
 
   const selectionWrite = (): Record<string, unknown> | undefined =>
     state.queries.find((query) => query.table === "attempts" && query.op === "update")?.values;
@@ -1291,7 +1291,7 @@ describe("complete-stage: only the simulation's own stages can be submitted", ()
 
 describe("select: what the browser is told when the save fails", () => {
   const select = (): Promise<Response> =>
-    selectLead(new Request("http://localhost/api/student/crm-leads/lead-1/select", { method: "POST" }), { params: { leadId: "lead-1" } });
+    selectLead(new Request("http://localhost/api/student/crm-leads/lead-1/select", { method: "POST" }), { params: Promise.resolve({ leadId: "lead-1" }) });
 
   it("the database refuses the \"selected\" status: a generic sentence, with no file name or database text", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);

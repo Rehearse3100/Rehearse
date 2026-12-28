@@ -7,7 +7,7 @@ import { NextResponse } from "next/server";
 import { requireProfessorApi } from "@/lib/api-auth";
 import { createServiceClient } from "@/lib/supabase/server";
 
-type RouteContext = { params: { classId: string } };
+type RouteContext = { params: Promise<{ classId: string }> };
 
 type DeleteBody = {
   studentId?: string;
@@ -18,9 +18,10 @@ type DeleteBody = {
  */
 export async function DELETE(
   request: Request,
-  { params }: RouteContext
+  context: RouteContext
 ): Promise<NextResponse> {
   try {
+    const params = await context.params;
     const auth = await requireProfessorApi();
     if (!auth.ok) {
       return auth.response;

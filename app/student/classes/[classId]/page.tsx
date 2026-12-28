@@ -25,7 +25,7 @@ import type { SimulationStage } from "@/types";
 
 export const dynamic = "force-dynamic";
 
-type PageProps = { params: { classId: string } };
+type PageProps = { params: Promise<{ classId: string }> };
 
 type InProgressAttemptRow = {
   id: string;
@@ -38,9 +38,8 @@ type InProgressAttemptRow = {
 /**
  * Class detail — student picks a simulation inside one class.
  */
-export default async function StudentClassPage({
-  params,
-}: PageProps): Promise<React.ReactElement> {
+export default async function StudentClassPage(props: PageProps): Promise<React.ReactElement> {
+  const params = await props.params;
   const session = await getStudentSession();
   if (!session) {
     redirect("/student-login");

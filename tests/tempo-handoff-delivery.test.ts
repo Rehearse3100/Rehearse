@@ -98,8 +98,8 @@ function attemptAt(currentStage: string, stageData: Record<string, unknown>, sco
 /** The stage element the page renders (inside the CRM wrapper). */
 async function renderedStage(): Promise<React.ReactElement<Record<string, unknown>>> {
   const page = (await StudentSimulationPage({
-    params: { id: TEMPO_SIMULATION_ID },
-    searchParams: { classId: DEFAULT_CLASS_ID },
+    params: Promise.resolve({ id: TEMPO_SIMULATION_ID }),
+    searchParams: Promise.resolve({ classId: DEFAULT_CLASS_ID }),
   })) as React.ReactElement<{ children: React.ReactElement<Record<string, unknown>> }>;
   return page.props.children;
 }

@@ -131,7 +131,7 @@ export type SimulationVoiceConfig = {
 };
 
 export type SimulationVoiceReturn = {
-  avatarRef: React.RefObject<AvatarRef>;
+  avatarRef: React.RefObject<AvatarRef | null>;
   statusText: string;
   userTranscripts: string;
   personaTranscripts: string;

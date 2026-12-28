@@ -10,7 +10,7 @@ import { requireProfessorApi } from "@/lib/api-auth";
 import { DEFAULT_CLASS_ID } from "@/lib/constants";
 import { createServiceClient } from "@/lib/supabase/server";
 
-type RouteContext = { params: { classId: string } };
+type RouteContext = { params: Promise<{ classId: string }> };
 
 type PatchBody = {
   name?: string;
@@ -34,9 +34,10 @@ const VALID_COLOR_SCHEMES = new Set([
  */
 export async function GET(
   _request: Request,
-  { params }: RouteContext
+  context: RouteContext
 ): Promise<NextResponse> {
   try {
+    const params = await context.params;
     const auth = await requireProfessorApi();
     if (!auth.ok) {
       return auth.response;
@@ -117,9 +118,10 @@ export async function GET(
  */
 export async function PATCH(
   request: Request,
-  { params }: RouteContext
+  context: RouteContext
 ): Promise<NextResponse> {
   try {
+    const params = await context.params;
     if (params.classId === DEFAULT_CLASS_ID) {
       return NextResponse.json(
         { error: "The default class cannot be modified." },
@@ -240,9 +242,10 @@ export async function PATCH(
  */
 export async function DELETE(
   _request: Request,
-  { params }: RouteContext
+  context: RouteContext
 ): Promise<NextResponse> {
   try {
+    const params = await context.params;
     if (params.classId === DEFAULT_CLASS_ID) {
       return NextResponse.json(
         { error: "The default class cannot be modified." },

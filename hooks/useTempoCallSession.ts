@@ -77,7 +77,7 @@ export type TempoCallShellState = Omit<
 
 export type TempoCallSession = {
   /** For the session's <Avatar ref={…} />. */
-  avatarRef: React.RefObject<AvatarRef>;
+  avatarRef: React.RefObject<AvatarRef | null>;
   shell: TempoCallShellState;
 };
 

@@ -23,17 +23,16 @@ import { createServiceClient } from "@/lib/supabase/server";
 import type { Attempt, Simulation, StageScore } from "@/types";
 
 type PageProps = {
-  params: { id: string };
-  searchParams: { attempt?: string; classId?: string; teststage?: string; callio?: string };
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ attempt?: string; classId?: string; teststage?: string; callio?: string }>;
 };
 
 /**
  * Student simulation session page — uses class-assigned simulations only.
  */
-export default async function StudentSimulationPage({
-  params,
-  searchParams,
-}: PageProps): Promise<React.ReactElement> {
+export default async function StudentSimulationPage(props: PageProps): Promise<React.ReactElement> {
+  const params = await props.params;
+  const searchParams = await props.searchParams;
   const session = await getStudentSession();
   if (!session) {
     redirect("/student-login");

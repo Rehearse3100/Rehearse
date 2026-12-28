@@ -131,8 +131,8 @@ describe("?teststage= on the simulation page", () => {
   /** The stage component the page renders (inside the CRM wrapper). */
   async function renderedStage(searchParams: Record<string, string>): Promise<unknown> {
     const page = (await StudentSimulationPage({
-      params: { id: TEMPO_SIMULATION_ID },
-      searchParams: { classId: DEFAULT_CLASS_ID, ...searchParams },
+      params: Promise.resolve({ id: TEMPO_SIMULATION_ID }),
+      searchParams: Promise.resolve({ classId: DEFAULT_CLASS_ID, ...searchParams }),
     })) as React.ReactElement<{ children: React.ReactElement }>;
     return page.props.children.type;
   }
@@ -153,8 +153,8 @@ describe("?teststage= on the simulation page", () => {
 describe("results previews on the complete page", () => {
   const complete = (searchParams: Record<string, string>): Promise<unknown> =>
     SimulationCompletePage({
-      params: { id: TEMPO_SIMULATION_ID },
-      searchParams: { classId: DEFAULT_CLASS_ID, ...searchParams },
+      params: Promise.resolve({ id: TEMPO_SIMULATION_ID }),
+      searchParams: Promise.resolve({ classId: DEFAULT_CLASS_ID, ...searchParams }),
     });
 
   it("?testresults= and ?testbadges=all show the mock results with the flag on", async () => {

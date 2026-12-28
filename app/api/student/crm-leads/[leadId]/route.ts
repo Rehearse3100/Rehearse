@@ -20,7 +20,7 @@ type PatchLeadBody = {
 };
 
 type RouteContext = {
-  params: { leadId: string };
+  params: Promise<{ leadId: string }>;
 };
 
 const LEAD_SELECT_COLUMNS =
@@ -76,7 +76,7 @@ export async function PATCH(
   }
 
   try {
-    const leadId = context.params.leadId?.trim();
+    const leadId = (await context.params).leadId?.trim();
     if (!leadId) {
       return NextResponse.json({ error: "Missing leadId." }, { status: 400 });
     }
@@ -172,7 +172,7 @@ export async function DELETE(
   }
 
   try {
-    const leadId = context.params.leadId?.trim();
+    const leadId = (await context.params).leadId?.trim();
     if (!leadId) {
       return NextResponse.json({ error: "Missing leadId." }, { status: 400 });
     }

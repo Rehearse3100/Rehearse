@@ -6,13 +6,14 @@
 import { redirect } from "next/navigation";
 
 type PageProps = {
-  searchParams: { role?: string; code?: string };
+  searchParams: Promise<{ role?: string; code?: string }>;
 };
 
 /**
  * ?role=student → /student-register (preserves ?code=); otherwise → /register.
  */
-export default function SignupPage({ searchParams }: PageProps): never {
+export default async function SignupPage(props: PageProps): Promise<never> {
+  const searchParams = await props.searchParams;
   const role = searchParams.role?.trim().toLowerCase() ?? "";
   const code = searchParams.code?.trim().toUpperCase() ?? "";
 

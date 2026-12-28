@@ -10,10 +10,11 @@ import { createClient } from "@/lib/supabase/server";
 import { requireRole } from "@/lib/auth-helpers";
 import type { Simulation } from "@/types";
 
-type PageProps = { params: { id: string } };
+type PageProps = { params: Promise<{ id: string }> };
 
-export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
-  const supabase = createClient();
+export async function generateMetadata(props: PageProps): Promise<Metadata> {
+  const params = await props.params;
+  const supabase = await createClient();
   const { data } = await supabase.from("simulations").select("title").eq("id", params.id).single();
   const title = data?.title ?? "Simulation";
   return { title: `Edit: ${title} — Rehearse` };
@@ -22,11 +23,10 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 /**
  * Edit existing simulation.
  */
-export default async function EditSimulationPage({
-  params,
-}: PageProps): Promise<React.ReactElement> {
+export default async function EditSimulationPage(props: PageProps): Promise<React.ReactElement> {
+  const params = await props.params;
   const profile = await requireRole("teacher");
-  const supabase = createClient();
+  const supabase = await createClient();
 
   const { data } = await supabase
     .from("simulations")
