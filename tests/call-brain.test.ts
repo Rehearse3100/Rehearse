@@ -3,8 +3,11 @@
  * The shared call brain (lib/server/call-brain.ts) and its prompt modules
  * (lib/server/call-prompt.ts, lib/server/tempo-call-cards.ts), moved from the
  * /tester/ai-call chat route:
- * - the two rendered system prompts and the label prompt are byte for byte the tester's
- *   (SHA-256 taken from the tester's code before the move);
+ * - the two rendered system prompts and the label prompt are pinned byte for byte:
+ *   Dr. Kim's and the label prompt are the tester's (SHA-256 taken from the tester's
+ *   code before the move); Dana's was too until her key facts were corrected and
+ *   completed on 2026-12-29, and is pinned as it is since then
+ *   (tests/tempo-call-facts.test.ts keeps her card as it was and lists every line that differs);
  * - the situation note each turn type and label gets, and its priority (the muted turn's
  *   mute reminder ranks with silent); strikes warn then end; the note alone decides
  *   endCall; the backstop; localTime; the minutes wording;
@@ -41,10 +44,13 @@ import { TEMPO_CALL_CARDS } from "@/lib/server/tempo-call-cards";
 const ROOT = path.resolve(__dirname, "..");
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-// SHA-256 of the tester's prompts before the move (2026-11-19): buildCardPrompt(persona)
-// from app/tester/ai-call/api/chat/persona-cards.ts and LABEL_SYSTEM_PROMPT from its brain.ts.
-const BEFORE_HASHES = {
-  tempo_discovery: "4bc553960f4cd80b23496141b827727679418bedd3a880b067c5c00b7c41a39d",
+// SHA-256 of the prompts. tempo_objections and label: the tester's prompts before the move
+// (2026-11-19): buildCardPrompt(persona) from app/tester/ai-call/api/chat/persona-cards.ts
+// and LABEL_SYSTEM_PROMPT from its brain.ts. tempo_discovery: Dana's card since her key
+// facts were corrected and completed (2026-12-29); until then it was the tester's too
+// (4bc55396…), and tests/tempo-call-facts.test.ts lists every line that differs from that card.
+const PROMPT_HASHES = {
+  tempo_discovery: "243d4832f2c639417dc81ba586b433d7185ecb2e84a4d31d440db713503a693b",
   tempo_objections: "3dfd0800a8b51b49765e17da80efcb6d70c762e41ab91e6260b03290d4b0c3a7",
   label: "c46dc9ef2fad63ec67c2d0e12d3c2b929aa724bdcc506b4159e7a0c6c8c16017",
 } as const;
@@ -165,10 +171,10 @@ afterEach(() => {
 
 // ── Prompts ───
 
-describe("the prompts are byte for byte the tester's", () => {
+describe("the prompts are pinned byte for byte", () => {
   it("the rendered card prompts for Dana and Dr. Kim", () => {
     for (const persona of CALL_PERSONAS) {
-      expect(sha256(buildCardPrompt(TEMPO_CALL_CARDS[persona])), persona).toBe(BEFORE_HASHES[persona]);
+      expect(sha256(buildCardPrompt(TEMPO_CALL_CARDS[persona])), persona).toBe(PROMPT_HASHES[persona]);
     }
     expect(buildCardPrompt(TEMPO_CALL_CARDS.tempo_discovery).startsWith(SHARED_RULES)).toBe(true);
   });
@@ -178,8 +184,8 @@ describe("the prompts are byte for byte the tester's", () => {
       const client = fakeClient();
       await runCallTurn(parsedTurn({ persona, newMessage: "Hi" }), client.openai);
       expect(client.replyCalls()[0]?.body.messages[0]?.role).toBe("system");
-      expect(sha256(client.replyCalls()[0]?.body.messages[0]?.content ?? ""), persona).toBe(BEFORE_HASHES[persona]);
-      expect(sha256(client.labelCalls()[0]?.body.messages[0]?.content ?? ""), "label").toBe(BEFORE_HASHES.label);
+      expect(sha256(client.replyCalls()[0]?.body.messages[0]?.content ?? ""), persona).toBe(PROMPT_HASHES[persona]);
+      expect(sha256(client.labelCalls()[0]?.body.messages[0]?.content ?? ""), "label").toBe(PROMPT_HASHES.label);
     }
   });
 

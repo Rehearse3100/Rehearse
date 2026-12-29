@@ -3,11 +3,16 @@
  * Dana Reyes's key facts (lib/server/tempo-call-facts.ts) and the card built from them
  * (lib/server/tempo-call-cards.ts; design: docs/call-scoring-design.md, section 7).
  * The card as it was before the facts list existed is kept here, word for word, and is
- * proven to be that card by the hash tests/call-brain.test.ts has pinned since the cards
- * were written. Against it: the card built from the list is the same card, field for
- * field, and renders to the same prompt, byte for byte; what she shares freely and her
- * reveal ladder are the list, in list order; Dr. Kim's card is untouched; and the facts
- * file stays on the server.
+ * proven to be that card by the hash tests/call-brain.test.ts pinned from when the cards
+ * were written until her facts changed. Against it, line by line, today's rendered card
+ * differs in exactly these ways and no other (her key facts corrected and completed,
+ * 2026-12-29): one line changed (the no show figure: about 1 in 6, not 18%), twelve
+ * lines added (four new steps of three lines: the cost of a missed appointment, the
+ * appointments a month, the front desk's hours, and what better looks like to her), and
+ * the five steps that follow a new one renumbered, their words untouched. Every other
+ * field of her card is as it was; what she shares freely and her reveal ladder are the
+ * list, in list order; Dr. Kim's card is untouched; and the facts file stays on the
+ * server.
  */
 
 import { createHash } from "node:crypto";
@@ -23,9 +28,11 @@ afterEach(() => {
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-/** SHA-256 of the rendered cards as pinned in tests/call-brain.test.ts since 2026-11-19. */
+/** SHA-256 of the rendered cards as tests/call-brain.test.ts pinned them on 2026-11-19 (Dana's until 2026-12-29). */
 const OLD_DANA_HASH = "4bc553960f4cd80b23496141b827727679418bedd3a880b067c5c00b7c41a39d";
 const DR_KIM_HASH = "3dfd0800a8b51b49765e17da80efcb6d70c762e41ab91e6260b03290d4b0c3a7";
+/** SHA-256 of Dana's rendered card since 2026-12-29 (tests/call-brain.test.ts pins the same). */
+const DANA_HASH = "243d4832f2c639417dc81ba586b433d7185ecb2e84a4d31d440db713503a693b";
 
 // ── Dana's card as it was before her facts moved to the list (2026-12-29) ───
 
@@ -94,15 +101,134 @@ describe("the card kept here is Dana's card as it was", () => {
   });
 });
 
-// ── The move ───
+// ── Today's card against the old one, line by line ───
 
-describe("Dana's card reads its facts from one list", () => {
-  it("the card built from the list is the old card, field for field, and renders byte for byte the same", () => {
-    expect(DANA).toEqual(OLD_DANA_CARD);
-    expect(buildCardPrompt(DANA)).toBe(buildCardPrompt(OLD_DANA_CARD));
-    expect(sha256(buildCardPrompt(DANA))).toBe(OLD_DANA_HASH);
+/** A reveal-ladder step's first line starts with its number. */
+const STEP_NUMBER = /^\d+\. /;
+
+const withoutStepNumber = (line: string): string => line.replace(STEP_NUMBER, "");
+
+type Difference =
+  | { kind: "changed"; from: string; to: string }
+  | { kind: "added"; line: string }
+  | { kind: "renumbered"; from: string; to: string };
+
+/**
+ * Every difference between two renderings, walking both from the top. A line that is the
+ * same but for its step number is "renumbered"; a new line standing before an old line
+ * that still comes later is "added"; any other line that differs is "changed". Lines that
+ * are equal are not listed.
+ */
+function differencesBetween(oldLines: readonly string[], newLines: readonly string[]): Difference[] {
+  const differences: Difference[] = [];
+  let oldIndex = 0;
+  let newIndex = 0;
+  while (oldIndex < oldLines.length || newIndex < newLines.length) {
+    const from = oldLines[oldIndex];
+    const to = newLines[newIndex];
+    if (from === to) {
+      oldIndex += 1;
+      newIndex += 1;
+    } else if (from !== undefined && to !== undefined && STEP_NUMBER.test(from) && withoutStepNumber(from) === withoutStepNumber(to)) {
+      differences.push({ kind: "renumbered", from, to });
+      oldIndex += 1;
+      newIndex += 1;
+    } else if (to !== undefined && (from === undefined || newLines.slice(newIndex + 1).some((later) => withoutStepNumber(later) === withoutStepNumber(from)))) {
+      differences.push({ kind: "added", line: to });
+      newIndex += 1;
+    } else {
+      differences.push({ kind: "changed", from: from ?? "(nothing)", to: to ?? "(nothing)" });
+      oldIndex += 1;
+      newIndex += 1;
+    }
+  }
+  return differences;
+}
+
+describe("Dana's key facts, corrected and completed (2026-12-29)", () => {
+  it("every field of her card but the reveal ladder is as it was", () => {
+    expect({ ...DANA, revealLadder: [] }).toEqual({ ...OLD_DANA_CARD, revealLadder: [] });
   });
 
+  it("line by line against the old card: one line changed, twelve added, five steps renumbered, and nothing else", () => {
+    const differences = differencesBetween(buildCardPrompt(OLD_DANA_CARD).split("\n"), buildCardPrompt(DANA).split("\n"));
+    expect(differences).toEqual([
+      // The corrected fact.
+      {
+        kind: "changed",
+        from: "1. Your no show rate is around 18%. You feel it, but you have not quantified it precisely.",
+        to: "1. About 1 in 6 of your appointments is a no show. You feel it, but you have not quantified it precisely.",
+      },
+      // New: the cost of a missed appointment.
+      { kind: "added", line: "2. A missed appointment costs you about $120." },
+      { kind: "added", line: "When: Only after the no show figure is out and the student asks what a missed appointment costs or is worth." },
+      { kind: "added", line: "Before that, if it comes up: It adds up, but you have not put a figure on it." },
+      // New: the appointments a month.
+      { kind: "added", line: "3. The group books about 6,400 appointments a month across the 8 locations." },
+      { kind: "added", line: "When: Only when the student asks how many appointments you handle, or works through the numbers with you." },
+      { kind: "added", line: "Before that, if it comes up: It is a lot, across eight locations." },
+      {
+        kind: "renumbered",
+        from: "2. Your front desk is drowning: phone scheduling and confirmation calls eat hours, and it stresses you daily.",
+        to: "4. Your front desk is drowning: phone scheduling and confirmation calls eat hours, and it stresses you daily.",
+      },
+      // New: the front desk's hours.
+      { kind: "added", line: "5. Each location's front desk spends about 6 hours a week on scheduling and confirmation calls." },
+      { kind: "added", line: "When: Only after the front desk strain is out and the student asks how much time it takes, or asks you to estimate it." },
+      { kind: "added", line: "Before that, if it comes up: Hours, every week." },
+      { kind: "renumbered", from: "3. Two front desk staff have quit in the last year.", to: "6. Two front desk staff have quit in the last year." },
+      {
+        kind: "renumbered",
+        from: "4. You are losing after hours demand. You have not really thought about this one.",
+        to: "7. You are losing after hours demand. You have not really thought about this one.",
+      },
+      {
+        kind: "renumbered",
+        from: "5. The 8th location broke the system. The manual approach sort of worked at 7 locations, but at 8 it is clearly failing. This is why now.",
+        to: "8. The 8th location broke the system. The manual approach sort of worked at 7 locations, but at 8 it is clearly failing. This is why now.",
+      },
+      {
+        kind: "renumbered",
+        from: "6. Your personal driver: you do not want to look bad to Dr. Kim. You were hired to fix operations, and the cracks showing at the new location feel like your problem to solve. You also genuinely care about your staff and worry about burnout and turnover.",
+        to: "9. Your personal driver: you do not want to look bad to Dr. Kim. You were hired to fix operations, and the cracks showing at the new location feel like your problem to solve. You also genuinely care about your staff and worry about burnout and turnover.",
+      },
+      // New, last in the ladder: what better looks like to her.
+      {
+        kind: "added",
+        line: "10. What better looks like to you: patients book and confirm without a phone call, and the front desk gets its time back for the people in the room.",
+      },
+      { kind: "added", line: "When: Only when the student asks what a better way of working would look like, or what you would want to change." },
+      { kind: "added", line: "Before that, if it comes up: You would want it to run more smoothly." },
+    ]);
+    expect(differences.filter((difference) => difference.kind === "changed")).toHaveLength(1);
+    expect(differences.filter((difference) => difference.kind === "added")).toHaveLength(12);
+    expect(differences.filter((difference) => difference.kind === "renumbered")).toHaveLength(5);
+  });
+
+  it("the comparison itself notices a changed line, an added line and a renumbered line, and nothing in equal texts", () => {
+    const before = ["TITLE", "1. One.", "When: a.", "2. Two.", "When: b.", "", "END"];
+    expect(differencesBetween(before, before)).toEqual([]);
+    expect(differencesBetween(before, ["TITLE", "1. One.", "When: a.", "2. New.", "When: n.", "3. Two.", "When: b!", "", "END"])).toEqual([
+      { kind: "added", line: "2. New." },
+      { kind: "added", line: "When: n." },
+      { kind: "renumbered", from: "2. Two.", to: "3. Two." },
+      { kind: "changed", from: "When: b.", to: "When: b!" },
+    ]);
+    // A line taken away is not passed over: it shows as changed.
+    expect(differencesBetween(before, ["TITLE", "1. One.", "2. Two.", "When: b.", "", "END"]).some((difference) => difference.kind === "changed")).toBe(true);
+  });
+
+  it("the card is pinned as it is now; it is no longer the card it was", () => {
+    expect(sha256(buildCardPrompt(DANA))).toBe(DANA_HASH);
+    expect(DANA_HASH).not.toBe(OLD_DANA_HASH);
+    expect(DANA.revealLadder).toHaveLength(10);
+    expect(buildCardPrompt(DANA)).not.toContain("18%");
+  });
+});
+
+// ── The list ───
+
+describe("Dana's card reads its facts from one list", () => {
   it("what she shares freely and her reveal ladder are the list, in list order", () => {
     expect(DANA.sharesFreely).toEqual(sharedLinesOf(TEMPO_DISCOVERY_FACTS));
     expect(DANA.revealLadder).toEqual(revealLadderOf(TEMPO_DISCOVERY_FACTS));
