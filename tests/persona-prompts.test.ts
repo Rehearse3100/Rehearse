@@ -9,8 +9,9 @@
  * load in a browser, and no "use client"
  * file reaches it through its imports (the import graph is walked), nor holds the
  * prompt text itself. The same reachability guard covers the shared call brain's card
- * text: lib/server/call-prompt.ts (the shared rules) and lib/server/tempo-call-cards.ts
- * (the Dana and Dr. Kim cards), and every file under lib/server/scoring/ (the rubric
+ * text: lib/server/call-prompt.ts (the shared rules), lib/server/tempo-call-cards.ts
+ * (the Dana and Dr. Kim cards) and lib/server/tempo-call-facts.ts (the personas' key
+ * facts, which the cards read), and every file under lib/server/scoring/ (the rubric
  * engine, its rubrics and the Prospecting scoring config) plus lib/server/tempo-prospecting-grading.ts,
  * which no browser file may import at all, not even for a type.
  */
@@ -125,6 +126,7 @@ describe("the prompts stay on the server", () => {
     serverModule,
     path.join(ROOT, "lib", "server", "call-prompt.ts"),
     path.join(ROOT, "lib", "server", "tempo-call-cards.ts"),
+    path.join(ROOT, "lib", "server", "tempo-call-facts.ts"),
   ];
 
   /** Every file a "use client" file reaches through its runtime imports (the client files included). */
@@ -142,7 +144,7 @@ describe("the prompts stay on the server", () => {
     return reachable;
   }
 
-  it("no \"use client\" file reaches lib/server/persona-prompts.ts, call-prompt.ts or tempo-call-cards.ts through its imports", () => {
+  it("no \"use client\" file reaches lib/server/persona-prompts.ts, call-prompt.ts, tempo-call-cards.ts or tempo-call-facts.ts through its imports", () => {
     expect(clientFiles.length).toBeGreaterThan(20);
     const reachable = reachableFromClient();
     for (const moduleFile of serverOnlyModules) {
