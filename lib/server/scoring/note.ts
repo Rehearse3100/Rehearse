@@ -12,6 +12,8 @@
  * term, and no run of five words from a check statement or needed fact that the student
  * didn't write themselves. If a check fails or the call fails, the note is built in code
  * from the same plan (buildCodeNote). Used by lib/server/scoring/grade.ts.
+ * For a transcript (fields marked with their speaker) "the submission" a quoted phrase
+ * must be in is the student's own lines only: the note never quotes the other speaker.
  */
 
 import type OpenAI from "openai";
@@ -135,8 +137,9 @@ const wordRuns = (text: string, size: number): Set<string> => {
 
 /**
  * The problems with a model-written note (empty when it can be saved): empty; a quoted
- * phrase that isn't in the submission; a forbidden term; or five words in a row from a
- * protected text (check statements and needed facts) that the student didn't write.
+ * phrase that isn't in the submission (in a transcript: that isn't in one of the
+ * student's own lines); a forbidden term; or five words in a row from a protected text
+ * (check statements and needed facts) that the student didn't write.
  */
 export function findNoteProblems(
   note: string,
@@ -146,7 +149,10 @@ export function findNoteProblems(
   if (!note.trim()) {
     return ["empty"];
   }
-  const fieldTexts = rules.submission.fields.map((field) => normalizeForMatch(field.value));
+  // A transcript (lines marked with their speaker): only the student's own lines may be quoted.
+  const hasSpeakers = rules.submission.fields.some((field) => field.source !== undefined);
+  const quotableFields = hasSpeakers ? rules.submission.fields.filter((field) => field.source === "student") : rules.submission.fields;
+  const fieldTexts = quotableFields.map((field) => normalizeForMatch(field.value));
   const isInSubmission = (phrase: string): boolean => {
     const needle = normalizeForMatch(trimPhrasePunctuation(phrase));
     return needle.length === 0 || fieldTexts.some((text) => text.includes(needle));
